@@ -7,3 +7,8 @@ commands.allow = ["get_shell_status"]
 identifier = "allow-phase1-probes"
 description = "Fixed isolated SQLite/backup diagnostics and bounded test toast; no arbitrary SQL or paths."
 commands.allow = ["run_sqlite_probe", "run_backup_probe", "send_test_toast", "get_toast_status"]
+
+[[permission]]
+identifier = "allow-task-crud"
+description = "Restricted M1.1 task list, create, edit, delete and completion commands; no arbitrary SQL or filesystem paths."
+commands.allow = ["list_tasks", "create_task", "update_task", "delete_task", "set_task_completed"]

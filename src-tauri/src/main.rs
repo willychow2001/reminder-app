@@ -3,11 +3,13 @@
 mod database;
 mod notifier;
 mod status;
+mod tasks;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 struct NativeState {
     database: Mutex<Option<database::Database>>,
+    task_database: Mutex<Option<database::Database>>,
     history: notifier::History,
 }
 
@@ -101,6 +103,105 @@ fn get_shell_status<R: tauri::Runtime>(
     Ok(status::shell_status())
 }
 
+fn main_only_task<R: tauri::Runtime>(
+    window: &tauri::WebviewWindow<R>,
+) -> Result<(), tasks::TaskCommandError> {
+    if window.label() != "main" {
+        return Err(tasks::TaskCommandError::permission_denied(
+            "Task commands are restricted to the main window.",
+        ));
+    }
+    Ok(())
+}
+
+async fn with_task_db<R, T, F>(
+    window: tauri::WebviewWindow<R>,
+    app: tauri::AppHandle<R>,
+    operation: F,
+) -> Result<T, tasks::TaskCommandError>
+where
+    R: tauri::Runtime,
+    T: Send + 'static,
+    F: FnOnce(&mut database::Database) -> Result<T, tasks::TaskCommandError> + Send + 'static,
+{
+    main_only_task(&window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<NativeState>();
+        let mut guard = state
+            .task_database
+            .lock()
+            .map_err(|_| tasks::TaskCommandError::database("Task database state unavailable."))?;
+        if guard.is_none() {
+            let root = app
+                .path()
+                .app_local_data_dir()
+                .map_err(|e| {
+                    tasks::TaskCommandError::database(format!(
+                        "App data directory unavailable: {e}"
+                    ))
+                })?
+                .join("tasks");
+            std::fs::create_dir_all(&root).map_err(|e| {
+                tasks::TaskCommandError::database(format!(
+                    "Failed to prepare task data directory: {e}"
+                ))
+            })?;
+            *guard = Some(database::Database::open_for_tasks(
+                &root.join("reminder-tasks.db"),
+            )?);
+        }
+        operation(guard.as_mut().unwrap())
+    })
+    .await
+    .map_err(|e| tasks::TaskCommandError::database(format!("Task worker failed: {e}")))?
+}
+
+#[tauri::command]
+async fn list_tasks<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    app: tauri::AppHandle<R>,
+    request: Option<tasks::ListTasksRequest>,
+) -> Result<tasks::ListTasksResponse, tasks::TaskCommandError> {
+    let request = request.unwrap_or_default();
+    with_task_db(window, app, move |db| db.list_tasks(request)).await
+}
+
+#[tauri::command]
+async fn create_task<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    app: tauri::AppHandle<R>,
+    request: tasks::CreateTaskRequest,
+) -> Result<tasks::TaskItem, tasks::TaskCommandError> {
+    with_task_db(window, app, move |db| db.create_task(request)).await
+}
+
+#[tauri::command]
+async fn update_task<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    app: tauri::AppHandle<R>,
+    request: tasks::UpdateTaskRequest,
+) -> Result<tasks::TaskItem, tasks::TaskCommandError> {
+    with_task_db(window, app, move |db| db.update_task(request)).await
+}
+
+#[tauri::command]
+async fn delete_task<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    app: tauri::AppHandle<R>,
+    request: tasks::DeleteTaskRequest,
+) -> Result<tasks::DeleteTaskResult, tasks::TaskCommandError> {
+    with_task_db(window, app, move |db| db.delete_task(request)).await
+}
+
+#[tauri::command]
+async fn set_task_completed<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+    app: tauri::AppHandle<R>,
+    request: tasks::SetTaskCompletedRequest,
+) -> Result<tasks::TaskItem, tasks::TaskCommandError> {
+    with_task_db(window, app, move |db| db.set_task_completed(request)).await
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
@@ -108,6 +209,7 @@ fn main() {
         }))
         .manage(NativeState {
             database: Mutex::new(None),
+            task_database: Mutex::new(None),
             history: Arc::new(Mutex::new(notifier::ToastHistory::default())),
         })
         .setup(|app| {
@@ -115,13 +217,18 @@ fn main() {
             notifier::activate(app.handle(), &std::env::args().collect::<Vec<_>>(), true);
             Ok(())
         })
-        // Narrow diagnostics only: no renderer SQL, paths, shell, or plugin access.
+        // Narrow commands only: no renderer SQL, paths, shell, or plugin access.
         .invoke_handler(tauri::generate_handler![
             get_shell_status,
             run_sqlite_probe,
             run_backup_probe,
             send_test_toast,
-            get_toast_status
+            get_toast_status,
+            list_tasks,
+            create_task,
+            update_task,
+            delete_task,
+            set_task_completed
         ])
         .run(tauri::generate_context!())
         .expect("failed to run the Reminder Tauri shell");

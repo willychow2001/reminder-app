@@ -42,9 +42,29 @@ describe('Tauri shell boundary', () => {
     expect(capability.windows).toEqual(['main']);
     expect(capability.local).toBe(true);
     expect(capability.remote).toBeUndefined();
-    expect(capability.permissions).toEqual(['allow-shell-status', 'allow-phase1-probes']);
-    expect(read('src-tauri/permissions/shell.toml')).toContain('commands.allow = ["get_shell_status"]');
-    for (const command of ['get_shell_status', 'run_sqlite_probe', 'run_backup_probe', 'send_test_toast', 'get_toast_status']) {
+    expect(capability.permissions).toEqual([
+      'allow-shell-status',
+      'allow-phase1-probes',
+      'allow-task-crud',
+    ]);
+    const shellToml = read('src-tauri/permissions/shell.toml');
+    expect(shellToml).toContain('commands.allow = ["get_shell_status"]');
+    expect(shellToml).toContain(
+      'commands.allow = ["list_tasks", "create_task", "update_task", "delete_task", "set_task_completed"]',
+    );
+    expect(shellToml).not.toMatch(/fs:|sql:|shell:|http:/i);
+    for (const command of [
+      'get_shell_status',
+      'run_sqlite_probe',
+      'run_backup_probe',
+      'send_test_toast',
+      'get_toast_status',
+      'list_tasks',
+      'create_task',
+      'update_task',
+      'delete_task',
+      'set_task_completed',
+    ]) {
       expect(read('src-tauri/build.rs')).toContain(`"${command}"`);
     }
     expect(config.build.frontendDist).toBe('../dist/tauri-renderer');

@@ -7,6 +7,11 @@ fn main() {
             "run_backup_probe",
             "send_test_toast",
             "get_toast_status",
+            "list_tasks",
+            "create_task",
+            "update_task",
+            "delete_task",
+            "set_task_completed",
         ]),
     ))
     .expect("failed to build the restricted Reminder shell");

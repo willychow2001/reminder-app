@@ -1,65 +1,226 @@
-//! Phase 1 diagnostics only. Never opens or restores an Electron database.
-use rusqlite::{backup::Backup, params, Connection};
+//! SQLite v1 persistence for Phase 1 isolated probes and M1.1 task CRUD.
+//! Never opens or restores an Electron database.
+use crate::tasks::{
+    self, CreateTaskRequest, DeleteTaskRequest, DeleteTaskResult, ListTasksRequest,
+    ListTasksResponse, SetTaskCompletedRequest, TaskCommandError, TaskItem, UpdateTaskRequest,
+    TASK_SCHEMA_VERSION,
+};
+use rusqlite::{backup::Backup, params, Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
 
+const REQUIRED_V1_TABLES: [&str; 6] = [
+    "schema_migrations",
+    "projects",
+    "tasks",
+    "task_local_overrides",
+    "reminder_deliveries",
+    "app_settings",
+];
+
+const REQUIRED_TASK_COLUMNS: [&str; 9] = [
+    "id",
+    "title",
+    "raw_input",
+    "notes",
+    "status",
+    "created_at",
+    "updated_at",
+    "completed_at",
+    "deleted_at",
+];
+
 pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
+
 pub struct Database {
     connection: Connection,
     path: PathBuf,
 }
+
+fn verify_v1_schema(connection: &Connection) -> Result<(), TaskCommandError> {
+    let version: i64 = connection
+        .query_row(
+            "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| TaskCommandError::schema(format!("Failed to read schema version: {e}")))?;
+    let min_version: Option<i64> = connection
+        .query_row("SELECT MIN(version) FROM schema_migrations", [], |r| {
+            r.get(0)
+        })
+        .map_err(|e| TaskCommandError::schema(format!("Failed to verify schema history: {e}")))?;
+    if version != TASK_SCHEMA_VERSION || min_version != Some(TASK_SCHEMA_VERSION) {
+        return Err(TaskCommandError::schema(
+            "Unsupported database schema; no migration performed",
+        ));
+    }
+
+    let mut stmt = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")
+        .map_err(|e| TaskCommandError::schema(format!("Failed to inspect schema tables: {e}")))?;
+    let existing_tables: HashSet<String> = stmt
+        .query_map([], |r| r.get(0))
+        .map_err(|e| TaskCommandError::schema(format!("Failed to query schema tables: {e}")))?
+        .collect::<rusqlite::Result<HashSet<_>>>()
+        .map_err(|e| TaskCommandError::schema(format!("Failed to read schema tables: {e}")))?;
+    for table in REQUIRED_V1_TABLES {
+        if !existing_tables.contains(table) {
+            return Err(TaskCommandError::schema(format!(
+                "Incomplete v1 database schema: missing table '{table}'"
+            )));
+        }
+    }
+
+    let mut col_stmt = connection
+        .prepare("PRAGMA table_info(tasks)")
+        .map_err(|e| TaskCommandError::schema(format!("Failed to inspect tasks columns: {e}")))?;
+    let existing_cols: HashSet<String> = col_stmt
+        .query_map([], |r| r.get(1))
+        .map_err(|e| TaskCommandError::schema(format!("Failed to query tasks columns: {e}")))?
+        .collect::<rusqlite::Result<HashSet<_>>>()
+        .map_err(|e| TaskCommandError::schema(format!("Failed to read tasks columns: {e}")))?;
+    for column in REQUIRED_TASK_COLUMNS {
+        if !existing_cols.contains(column) {
+            return Err(TaskCommandError::schema(format!(
+                "Incomplete v1 tasks table: missing column '{column}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Database {
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let mut connection = Connection::open(path).map_err(|e| e.to_string())?;
+    pub fn open_for_tasks(path: &Path) -> Result<Self, TaskCommandError> {
+        let mut connection = Connection::open(path)
+            .map_err(|e| TaskCommandError::database(format!("Failed to open database: {e}")))?;
         connection
             .busy_timeout(Duration::from_secs(5))
-            .map_err(|e| e.to_string())?;
-        // Reject unknown/newer schemas before any persistent pragma or migration.
+            .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
+        // Reject unknown/corrupt/newer schemas before any persistent pragma or migration.
         let exists: bool = connection
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='schema_migrations')",
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
                 [],
                 |r| r.get(0),
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| TaskCommandError::database(format!("Database unreadable or corrupt: {e}")))?;
         if exists {
-            let version: i64 = connection
+            verify_v1_schema(&connection)?;
+        } else {
+            let count: i64 = connection
                 .query_row(
-                    "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
                     [],
                     |r| r.get(0),
                 )
-                .map_err(|e| e.to_string())?;
-            if version != 1 {
-                return Err("Unsupported database schema; no migration performed".into());
-            }
-        } else {
-            let count: i64 = connection.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+                .map_err(|e| {
+                    TaskCommandError::database(format!("Database inspection failed: {e}"))
+                })?;
             if count != 0 {
-                return Err("Unrecognized database; refusing initialization".into());
+                return Err(TaskCommandError::schema(
+                    "Unrecognized database; refusing initialization",
+                ));
             }
-            let tx = connection.transaction().map_err(|e| e.to_string())?;
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| {
+                    TaskCommandError::database(format!("Failed to start schema transaction: {e}"))
+                })?;
             tx.execute_batch(include_str!("schema-v1.sql"))
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| TaskCommandError::schema(format!("Failed to apply v1 schema: {e}")))?;
             tx.execute(
                 "INSERT INTO schema_migrations VALUES(1,'initial_phase1_schema',?)",
                 [now()],
             )
-            .map_err(|e| e.to_string())?;
-            tx.commit().map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                TaskCommandError::schema(format!("Failed to record schema version: {e}"))
+            })?;
+            tx.commit().map_err(|e| {
+                TaskCommandError::database(format!("Failed to commit schema transaction: {e}"))
+            })?;
         }
         connection
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| TaskCommandError::database(format!("Failed to configure PRAGMAs: {e}")))?;
         Ok(Self {
             connection,
             path: path.to_owned(),
         })
+    }
+
+    pub fn open(path: &Path) -> Result<Self, String> {
+        Self::open_for_tasks(path).map_err(|e| e.message)
+    }
+
+    pub fn list_tasks(
+        &mut self,
+        request: ListTasksRequest,
+    ) -> Result<ListTasksResponse, TaskCommandError> {
+        tasks::list_tasks(&mut self.connection, request)
+    }
+
+    pub fn create_task(
+        &mut self,
+        request: CreateTaskRequest,
+    ) -> Result<TaskItem, TaskCommandError> {
+        tasks::create_task(&mut self.connection, request)
+    }
+
+    pub fn update_task(
+        &mut self,
+        request: UpdateTaskRequest,
+    ) -> Result<TaskItem, TaskCommandError> {
+        tasks::update_task(&mut self.connection, request)
+    }
+
+    pub fn delete_task(
+        &mut self,
+        request: DeleteTaskRequest,
+    ) -> Result<DeleteTaskResult, TaskCommandError> {
+        tasks::delete_task(&mut self.connection, request)
+    }
+
+    pub fn set_task_completed(
+        &mut self,
+        request: SetTaskCompletedRequest,
+    ) -> Result<TaskItem, TaskCommandError> {
+        tasks::set_task_completed(&mut self.connection, request)
+    }
+
+    #[cfg(test)]
+    pub fn open_read_only_for_test(path: &Path) -> Result<Self, TaskCommandError> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(
+                |e| TaskCommandError::database(format!("Failed to open read-only db: {e}")),
+            )?;
+        connection
+            .busy_timeout(Duration::from_secs(1))
+            .map_err(|e| TaskCommandError::database(e.to_string()))?;
+        verify_v1_schema(&connection)?;
+        connection
+            .execute_batch("PRAGMA foreign_keys=ON;")
+            .map_err(|e| TaskCommandError::database(e.to_string()))?;
+        Ok(Self {
+            connection,
+            path: path.to_owned(),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn set_busy_timeout_for_test(&mut self, timeout: Duration) {
+        self.connection.busy_timeout(timeout).unwrap();
+    }
+
+    #[cfg(test)]
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.connection
     }
     pub fn probe(&mut self, label: &str) -> Result<Value, String> {
         let id = uuid::Uuid::new_v4().to_string();

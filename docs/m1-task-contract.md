@@ -1,0 +1,43 @@
+# M1.1 Task Data Contract and Rust CRUD
+
+Status: Implemented on working branch (pending independent verification). Scope is M1.1 backend and shared TypeScript contract only; sticky-note UI (`M1.2` / `M2.x`) and background reminder scheduling (`M3.x`) are out of scope.
+
+## Schema version and compatibility
+
+- Uses the existing frozen SQLite v1 schema (`src-tauri/src/schema-v1.sql`, `schema_migrations.version = 1`), kept equivalent to `src/main/db/migrations.ts` and verified by automated drift tests.
+- Database initialization runs inside an explicit `BEGIN IMMEDIATE` transaction (`TransactionBehavior::Immediate`) with `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and a 5-second `busy_timeout`.
+- Opening an existing database validates `schema_migrations` (`MIN(version) = MAX(version) = 1`), all six v1 tables, and required `tasks` columns before applying persistent pragmas or writes. Corrupt, unrecognized, incomplete, or newer-schema databases are rejected without resetting or migrating.
+- M1.1 task storage uses a dedicated isolated file (`<app_local_data_dir>/tasks/reminder-tasks.db` beneath the Tauri preview identity `com.vismed.reminder.tauri.preview`). It is separate from both the Electron database and the Phase 1 diagnostic probe database (`phase1-isolated/reminder-probe.db`).
+- All writes (`create_task`, `update_task`, `delete_task`, `set_task_completed`) execute inside `BEGIN IMMEDIATE` transactions on Tauri's blocking thread pool behind a serialized `Mutex`; `list_tasks` reads a consistent snapshot (`count` + page rows) inside a `DEFERRED` read transaction.
+- Editing, completing, uncompleting, or soft-deleting a task updates only its owned columns and preserves all pre-existing v1 fields (`raw_input` when previously distinct from `title`, `project_id`, `urgency`, `planned_date`, `due_kind`, `original_due_*`, `reminder_*`, `source_*`).
+
+## Shared contract (`src/shared/tasks.ts` <-> `src-tauri/src/tasks.rs`)
+
+### `TaskItem`
+- `id`: canonical lowercase UUID v4 string
+- `title`: trimmed non-empty string (`1..=200` Unicode scalar characters, `\r\n`/`\r` normalized to `\n`, no NUL or lone surrogates)
+- `notes`: string (`0..=4000` Unicode scalar characters, `\r\n`/`\r` normalized to `\n`, internal indentation and blank lines preserved, no NUL or lone surrogates)
+- `status`: `'open' | 'done' | 'dropped'`
+- `completed`: boolean (`status === 'done'`)
+- `completedAt`: ISO-8601 UTC millisecond string when completed, otherwise `null`
+- `createdAt` / `updatedAt`: ISO-8601 UTC millisecond strings
+
+### Restricted Tauri IPC commands (`allow-task-crud`, local `main` window only)
+1. `list_tasks({ filter?: 'all' | 'open' | 'completed', limit?: 1..=500, offset?: 0..=100000 })` -> `{ tasks, total, limit, offset, hasMore, schemaVersion }` (excludes `deleted_at IS NOT NULL`; ordered `created_at DESC, rowid DESC, id ASC`)
+2. `create_task({ title, notes? })` -> `TaskItem`
+3. `update_task({ id, title?, notes? })` -> `TaskItem` (requires at least one of `title` or `notes`; no-op edit preserves `updatedAt`)
+4. `delete_task({ id })` -> `{ id, deleted, alreadyDeleted, deletedAt }` (soft-delete; non-existent ID returns `NOT_FOUND`; repeated delete of an already soft-deleted ID returns `deleted: false, alreadyDeleted: true` without altering `deletedAt`)
+5. `set_task_completed({ id, completed })` -> `TaskItem` (reversible `open <-> done`; repeated identical state is idempotent and preserves timestamps)
+
+### Structured error codes (`TaskCommandError`)
+`VALIDATION_ERROR`, `INVALID_ID`, `NOT_FOUND`, `DATABASE_ERROR`, `SCHEMA_ERROR`, `PERMISSION_DENIED`, `RUNTIME_UNAVAILABLE`.
+
+## Security boundary
+- All five task commands are registered in `src-tauri/build.rs`, grouped under `allow-task-crud` in `src-tauri/permissions/shell.toml`, and granted solely to the local `main` window in `src-tauri/capabilities/main.json`.
+- Every command enforces `window.label() == "main"` and `#[serde(deny_unknown_fields)]`.
+- No arbitrary SQL, filesystem, shell, HTTP, or path parameters are accepted or exposed to the frontend.
+
+## Known limits (by design for M1.1)
+- No task management UI (`M1.2`), sticky-note window (`M2.x`), reminder scheduling (`M3.x`), or Electron user-data migration (`M4.2`) is wired yet.
+- Soft-deleted rows remain in SQLite (`deleted_at IS NOT NULL`) to support future undo/audit flows; permanent purge is not part of M1.1.
+- Full-package NSIS installer build and real-user GUI launch were not executed for this backend-only milestone.

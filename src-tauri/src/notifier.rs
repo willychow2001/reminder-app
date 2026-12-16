@@ -354,6 +354,7 @@ mod tests {
         let app = tauri::test::mock_builder()
             .manage(crate::NativeState {
                 database: Mutex::new(None),
+                task_database: Mutex::new(None),
                 history: Default::default(),
             })
             .build(tauri::test::mock_context(tauri::test::noop_assets()))

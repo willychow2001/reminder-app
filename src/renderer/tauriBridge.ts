@@ -1,6 +1,27 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { SqliteProbeResult, BackupRestoreProbeResult, ToastProbeResult } from '../shared/types';
 import { validateToastRequest, type ToastProbeRequest } from '../shared/ipc';
+import {
+  normalizeTaskCommandError,
+  parseDeleteTaskResult,
+  parseListTasksResponse,
+  parseTaskItem,
+  TAURI_TASK_COMMANDS,
+  TaskContractError,
+  validateCreateTaskRequest,
+  validateDeleteTaskRequest,
+  validateListTasksRequest,
+  validateSetTaskCompletedRequest,
+  validateUpdateTaskRequest,
+  type CreateTaskRequest,
+  type DeleteTaskRequest,
+  type DeleteTaskResult,
+  type ListTasksRequest,
+  type ListTasksResponse,
+  type SetTaskCompletedRequest,
+  type TaskItem,
+  type UpdateTaskRequest,
+} from '../shared/tasks';
 
 export interface ShellStatus {
   protocolVersion: 1;
@@ -50,4 +71,64 @@ export const sendTauriToast = (request: ToastProbeRequest = {}) =>
 export async function readTauriToast(): Promise<TauriToastResult | null> {
   if (!isTauri()) throw new Error('Tauri runtime unavailable; open the native Tauri shell.');
   return invoke<TauriToastResult | null>('get_toast_status');
+}
+
+async function invokeTaskCommand<T>(
+  command: (typeof TAURI_TASK_COMMANDS)[keyof typeof TAURI_TASK_COMMANDS],
+  prepareRequest: () => unknown,
+  parseResponse: (raw: unknown) => T,
+): Promise<T> {
+  if (!isTauri()) {
+    throw new TaskContractError(
+      'RUNTIME_UNAVAILABLE',
+      'Tauri runtime unavailable; open the native Tauri shell.',
+    );
+  }
+  const request = prepareRequest();
+  try {
+    const result: unknown = await invoke(command, { request });
+    return parseResponse(result);
+  } catch (error) {
+    throw normalizeTaskCommandError(error);
+  }
+}
+
+export function listTauriTasks(request?: ListTasksRequest): Promise<ListTasksResponse> {
+  return invokeTaskCommand(
+    TAURI_TASK_COMMANDS.list,
+    () => validateListTasksRequest(request),
+    parseListTasksResponse,
+  );
+}
+
+export function createTauriTask(request: CreateTaskRequest): Promise<TaskItem> {
+  return invokeTaskCommand(
+    TAURI_TASK_COMMANDS.create,
+    () => validateCreateTaskRequest(request),
+    parseTaskItem,
+  );
+}
+
+export function updateTauriTask(request: UpdateTaskRequest): Promise<TaskItem> {
+  return invokeTaskCommand(
+    TAURI_TASK_COMMANDS.update,
+    () => validateUpdateTaskRequest(request),
+    parseTaskItem,
+  );
+}
+
+export function deleteTauriTask(request: DeleteTaskRequest): Promise<DeleteTaskResult> {
+  return invokeTaskCommand(
+    TAURI_TASK_COMMANDS.delete,
+    () => validateDeleteTaskRequest(request),
+    parseDeleteTaskResult,
+  );
+}
+
+export function setTauriTaskCompleted(request: SetTaskCompletedRequest): Promise<TaskItem> {
+  return invokeTaskCommand(
+    TAURI_TASK_COMMANDS.setCompleted,
+    () => validateSetTaskCompletedRequest(request),
+    parseTaskItem,
+  );
 }

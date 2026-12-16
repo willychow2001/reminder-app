@@ -1,11 +1,34 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { readShellStatus, runTauriSqliteProbe, runTauriBackupProbe, sendTauriToast, readTauriToast } from '../src/renderer/tauriBridge';
+import {
+  createTauriTask,
+  deleteTauriTask,
+  listTauriTasks,
+  readShellStatus,
+  readTauriToast,
+  runTauriBackupProbe,
+  runTauriSqliteProbe,
+  sendTauriToast,
+  setTauriTaskCompleted,
+  updateTauriTask,
+} from '../src/renderer/tauriBridge';
+import { TaskContractError } from '../src/shared/tasks';
 
 const { invoke, isTauri } = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke, isTauri }));
 
 const validStatus = {
   protocolVersion: 1, runtime: 'tauri', appVersion: '0.1.0', platform: 'windows', arch: 'x86_64', diagnostics: 'sqlite-toast',
+};
+const VALID_TASK_ID = '550e8400-e29b-41d4-a716-446655440000';
+const validTask = {
+  id: VALID_TASK_ID,
+  title: '買牛奶',
+  notes: '第一行\n第二行',
+  status: 'open' as const,
+  completed: false,
+  completedAt: null,
+  createdAt: '2026-12-16T09:00:00.000Z',
+  updatedAt: '2026-12-16T09:00:00.000Z',
 };
 
 describe('restricted Tauri bridge', () => {
@@ -24,6 +47,11 @@ describe('restricted Tauri bridge', () => {
     await expect(runTauriBackupProbe()).rejects.toThrow('Tauri runtime unavailable');
     await expect(sendTauriToast()).rejects.toThrow('Tauri runtime unavailable');
     await expect(readTauriToast()).rejects.toThrow('Tauri runtime unavailable');
+    await expect(listTauriTasks()).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
+    await expect(createTauriTask({ title: 'Test' })).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
+    await expect(updateTauriTask({ id: VALID_TASK_ID, title: 'Edit' })).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
+    await expect(deleteTauriTask({ id: VALID_TASK_ID })).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
+    await expect(setTauriTaskCompleted({ id: VALID_TASK_ID, completed: true })).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
     expect(invoke).not.toHaveBeenCalled();
   });
 
@@ -33,6 +61,66 @@ describe('restricted Tauri bridge', () => {
     expect(invoke.mock.calls).toEqual([['run_sqlite_probe'],['run_backup_probe'],['send_test_toast',{request:{title:'中文'}}]]);
     expect(() => sendTauriToast({body:'x'.repeat(201)})).toThrow('exceeds 200');
     expect(() => sendTauriToast({path:'secret'} as never)).toThrow('unexpected key');
+  });
+
+  it('uses fixed M1.1 task CRUD commands and rejects invalid payloads before invoke', async () => {
+    invoke
+      .mockResolvedValueOnce(validTask)
+      .mockResolvedValueOnce({
+        tasks: [validTask],
+        total: 1,
+        limit: 200,
+        offset: 0,
+        hasMore: false,
+        schemaVersion: 1,
+      })
+      .mockResolvedValueOnce({ ...validTask, title: '更新標題' })
+      .mockResolvedValueOnce({
+        ...validTask,
+        status: 'done',
+        completed: true,
+        completedAt: '2026-12-16T09:05:00.000Z',
+      })
+      .mockResolvedValueOnce({
+        id: VALID_TASK_ID,
+        deleted: true,
+        alreadyDeleted: false,
+        deletedAt: '2026-12-16T09:06:00.000Z',
+      });
+
+    await expect(createTauriTask({ title: '  買牛奶  ', notes: '第一行\r\n第二行' })).resolves.toEqual(validTask);
+    await expect(listTauriTasks()).resolves.toMatchObject({ total: 1, schemaVersion: 1 });
+    await expect(updateTauriTask({ id: VALID_TASK_ID, title: '更新標題' })).resolves.toMatchObject({ title: '更新標題' });
+    await expect(setTauriTaskCompleted({ id: VALID_TASK_ID, completed: true })).resolves.toMatchObject({ completed: true });
+    await expect(deleteTauriTask({ id: VALID_TASK_ID })).resolves.toMatchObject({ deleted: true });
+
+    expect(invoke.mock.calls).toEqual([
+      ['create_task', { request: { title: '買牛奶', notes: '第一行\n第二行' } }],
+      ['list_tasks', { request: { filter: 'all', limit: 200, offset: 0 } }],
+      ['update_task', { request: { id: VALID_TASK_ID, title: '更新標題' } }],
+      ['set_task_completed', { request: { id: VALID_TASK_ID, completed: true } }],
+      ['delete_task', { request: { id: VALID_TASK_ID } }],
+    ]);
+
+    invoke.mockClear();
+    await expect(createTauriTask({ title: '   ' })).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    await expect(createTauriTask({ title: 'ok', path: 'C:/secret.db' } as never)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    await expect(listTauriTasks({ sql: 'SELECT * FROM tasks' } as never)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    await expect(deleteTauriTask({ id: 'bad-id' })).rejects.toMatchObject({ code: 'INVALID_ID' });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it('propagates structured Rust errors, ACL failures, and rejects malformed task responses', async () => {
+    invoke.mockRejectedValueOnce({ code: 'NOT_FOUND', message: 'Task not found', field: 'id' });
+    await expect(deleteTauriTask({ id: VALID_TASK_ID })).rejects.toEqual(
+      expect.objectContaining({ code: 'NOT_FOUND', field: 'id' }),
+    );
+
+    invoke.mockRejectedValueOnce(new Error('command create_task not allowed'));
+    await expect(createTauriTask({ title: 'Blocked' })).rejects.toBeInstanceOf(TaskContractError);
+
+    invoke.mockResolvedValueOnce({ id: VALID_TASK_ID, title: 'Bad', status: 'done', completed: false });
+    await expect(createTauriTask({ title: 'Malformed' })).rejects.toMatchObject({ code: 'DATABASE_ERROR' });
   });
 
   it('propagates ACL/transport failures without manufacturing success', async () => {
