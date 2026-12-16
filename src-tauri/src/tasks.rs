@@ -1473,4 +1473,180 @@ mod tests {
             listed.tasks[0].completed_at.is_some()
         );
     }
+
+    #[test]
+    fn rejects_interrupted_wal_without_checkpointing_and_recovers_valid_wal() {
+        use crate::database::sidecar_path;
+        use rusqlite::config::DbConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Rejected interrupted-WAL DB (missing required index committed in uncheckpointed WAL):
+        //    must return SchemaError and leave main DB, -wal, and -shm byte-for-byte unchanged.
+        let orphan_path = dir.path().join("orphan-interrupted.db");
+        let wal_path = sidecar_path(&orphan_path, "-wal");
+        let shm_path = sidecar_path(&orphan_path, "-shm");
+        {
+            let raw = Connection::open(&orphan_path).unwrap();
+            raw.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .unwrap();
+            raw.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            raw.execute_batch(include_str!("schema-v1.sql")).unwrap();
+            raw.execute(
+                "INSERT INTO schema_migrations VALUES (1, 'initial_phase1_schema', '2026-12-16T00:00:00.000Z')",
+                [],
+            )
+            .unwrap();
+            raw.execute_batch("DROP INDEX idx_tasks_status_planned_date;")
+                .unwrap();
+        }
+        assert!(wal_path.exists(), "fixture must leave uncheckpointed WAL");
+        let before_db = std::fs::read(&orphan_path).unwrap();
+        let before_wal = std::fs::read(&wal_path).unwrap();
+        assert!(
+            before_wal.len() > before_db.len(),
+            "expected uncheckpointed WAL frames larger than initial main DB"
+        );
+        let before_shm = shm_path.exists().then(|| std::fs::read(&shm_path).unwrap());
+
+        let err = match Database::open_for_tasks(&orphan_path) {
+            Ok(_) => panic!("expected interrupted incomplete WAL DB to be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err.code, TaskErrorCode::SchemaError);
+        assert_eq!(
+            std::fs::read(&orphan_path).unwrap(),
+            before_db,
+            "rejected interrupted WAL DB main file must not be checkpointed or mutated"
+        );
+        assert!(
+            wal_path.exists(),
+            "rejected interrupted WAL sidecar must not be removed"
+        );
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            before_wal,
+            "rejected interrupted WAL sidecar bytes must remain unchanged"
+        );
+        assert_eq!(
+            shm_path.exists().then(|| std::fs::read(&shm_path).unwrap()),
+            before_shm,
+            "rejected interrupted WAL -shm state must remain unchanged"
+        );
+
+        // Also test when -shm was absent before open (simulating orphaned DB + WAL pair only).
+        if shm_path.exists() {
+            std::fs::remove_file(&shm_path).unwrap();
+        }
+        let err_no_shm = match Database::open_for_tasks(&orphan_path) {
+            Ok(_) => panic!("expected interrupted incomplete WAL DB without -shm to be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(err_no_shm.code, TaskErrorCode::SchemaError);
+        assert_eq!(std::fs::read(&orphan_path).unwrap(), before_db);
+        assert_eq!(std::fs::read(&wal_path).unwrap(), before_wal);
+        assert!(
+            !shm_path.exists(),
+            "rejecting orphaned DB + WAL must not create a -shm file"
+        );
+
+        // 2. Valid interrupted-WAL DB with committed task in uncheckpointed WAL must open,
+        //    recover the task, and allow normal CRUD writes.
+        let valid_path = dir.path().join("valid-interrupted.db");
+        let valid_wal = sidecar_path(&valid_path, "-wal");
+        let task_id = Uuid::new_v4().to_string();
+        let ts = now();
+        {
+            let raw = Connection::open(&valid_path).unwrap();
+            raw.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .unwrap();
+            raw.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            raw.execute_batch(include_str!("schema-v1.sql")).unwrap();
+            raw.execute(
+                "INSERT INTO schema_migrations VALUES (1, 'initial_phase1_schema', ?1)",
+                [&ts],
+            )
+            .unwrap();
+            raw.execute(
+                "INSERT INTO tasks (id, title, raw_input, notes, urgency, status, due_kind, \
+                 reminder_revision, created_at, updated_at) \
+                 VALUES (?1, '中斷前已提交的任務', '中斷前已提交的任務', '第一行\n第二行', \
+                 'normal', 'open', 'none', 0, ?2, ?2)",
+                params![&task_id, &ts],
+            )
+            .unwrap();
+        }
+        assert!(valid_wal.exists());
+
+        let mut recovered = Database::open_for_tasks(&valid_path).unwrap();
+        let listed = recovered.list_tasks(ListTasksRequest::default()).unwrap();
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.tasks[0].id, task_id);
+        assert_eq!(listed.tasks[0].title, "中斷前已提交的任務");
+
+        let created = recovered
+            .create_task(CreateTaskRequest {
+                title: "恢復後新增".into(),
+                notes: None,
+            })
+            .unwrap();
+        assert_eq!(created.title, "恢復後新增");
+        assert_eq!(
+            recovered
+                .list_tasks(ListTasksRequest::default())
+                .unwrap()
+                .total,
+            2
+        );
+    }
+
+    #[test]
+    fn supports_independent_connections_editing_disjoint_fields() {
+        let (_dir, path, mut db_setup) = temp_db();
+        let task = db_setup
+            .create_task(CreateTaskRequest {
+                title: "Initial title".into(),
+                notes: Some("Initial notes".into()),
+            })
+            .unwrap();
+        drop(db_setup);
+
+        let path_a = path.clone();
+        let path_b = path.clone();
+        let id_a = task.id.clone();
+        let id_b = task.id.clone();
+
+        let thread_a = thread::spawn(move || {
+            let mut conn = Database::open_for_tasks(&path_a).unwrap();
+            for i in 0..20 {
+                conn.update_task(UpdateTaskRequest {
+                    id: id_a.clone(),
+                    title: Some(format!("title-{i}")),
+                    notes: None,
+                })
+                .unwrap();
+            }
+        });
+        let thread_b = thread::spawn(move || {
+            let mut conn = Database::open_for_tasks(&path_b).unwrap();
+            for i in 0..20 {
+                conn.update_task(UpdateTaskRequest {
+                    id: id_b.clone(),
+                    title: None,
+                    notes: Some(format!("notes-{i}")),
+                })
+                .unwrap();
+            }
+        });
+        thread_a.join().unwrap();
+        thread_b.join().unwrap();
+
+        let mut verify = Database::open_for_tasks(&path).unwrap();
+        let listed = verify.list_tasks(ListTasksRequest::default()).unwrap();
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.tasks[0].title, "title-19");
+        assert_eq!(listed.tasks[0].notes, "notes-19");
+    }
 }

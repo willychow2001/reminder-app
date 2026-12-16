@@ -5,10 +5,11 @@ use crate::tasks::{
     ListTasksResponse, SetTaskCompletedRequest, TaskCommandError, TaskItem, UpdateTaskRequest,
     TASK_SCHEMA_VERSION,
 };
-use rusqlite::{backup::Backup, params, Connection, TransactionBehavior};
+use rusqlite::{backup::Backup, config::DbConfig, params, Connection, TransactionBehavior};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -103,9 +104,137 @@ pub fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+pub(crate) fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
 pub struct Database {
     connection: Connection,
     path: PathBuf,
+}
+
+fn validate_existing_schema_or_empty(connection: &Connection) -> Result<bool, TaskCommandError> {
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| TaskCommandError::database(format!("Database unreadable or corrupt: {e}")))?;
+    if exists {
+        verify_v1_schema(connection)?;
+        Ok(true)
+    } else {
+        let count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| TaskCommandError::database(format!("Database inspection failed: {e}")))?;
+        if count != 0 {
+            return Err(TaskCommandError::schema(
+                "Unrecognized database; refusing initialization",
+            ));
+        }
+        Ok(false)
+    }
+}
+
+fn inspect_staged_copy(
+    path: &Path,
+    wal_path: &Path,
+    journal_path: &Path,
+) -> Result<(), TaskCommandError> {
+    let inspect_dir = tempfile::tempdir().map_err(|e| {
+        TaskCommandError::database(format!("Failed to create schema inspection directory: {e}"))
+    })?;
+    let staged_db = inspect_dir.path().join("inspect.db");
+    std::fs::copy(path, &staged_db).map_err(|e| {
+        TaskCommandError::database(format!("Failed to stage database for inspection: {e}"))
+    })?;
+    if wal_path.exists() {
+        std::fs::copy(wal_path, sidecar_path(&staged_db, "-wal")).map_err(|e| {
+            TaskCommandError::database(format!("Failed to stage WAL for inspection: {e}"))
+        })?;
+    }
+    if journal_path.exists() {
+        std::fs::copy(journal_path, sidecar_path(&staged_db, "-journal")).map_err(|e| {
+            TaskCommandError::database(format!("Failed to stage journal for inspection: {e}"))
+        })?;
+    }
+
+    let inspect_conn = Connection::open(&staged_db)
+        .map_err(|e| TaskCommandError::database(format!("Database unreadable or corrupt: {e}")))?;
+    inspect_conn
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
+    validate_existing_schema_or_empty(&inspect_conn)?;
+    Ok(())
+}
+
+/// Validates any existing database file (including interrupted WAL/journal sidecars) without
+/// opening the target path read-write, preventing SQLite recovery or close-time WAL checkpointing
+/// from mutating a database that will be rejected.
+fn preflight_existing_database(path: &Path) -> Result<(), TaskCommandError> {
+    if path == Path::new(":memory:") {
+        return Ok(());
+    }
+    let wal_path = sidecar_path(path, "-wal");
+    let journal_path = sidecar_path(path, "-journal");
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if wal_path.exists() || journal_path.exists() {
+                return Err(TaskCommandError::database(
+                    "Orphaned WAL or journal sidecar exists without main database file",
+                ));
+            }
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(TaskCommandError::database(format!(
+                "Failed to inspect database path: {e}"
+            )));
+        }
+    };
+    if !meta.is_file() {
+        return Err(TaskCommandError::database(
+            "Database path is not a regular file",
+        ));
+    }
+    if meta.len() == 0 && !wal_path.exists() && !journal_path.exists() {
+        return Ok(());
+    }
+
+    // Check SQLite magic header with a pure read-only OS handle first.
+    {
+        let mut header = [0u8; 16];
+        let mut file = std::fs::File::open(path).map_err(|e| {
+            TaskCommandError::database(format!("Failed to open database file: {e}"))
+        })?;
+        let n = file.read(&mut header).map_err(|e| {
+            TaskCommandError::database(format!("Failed to read database header: {e}"))
+        })?;
+        if n < 16 || &header != b"SQLite format 3\0" {
+            return Err(TaskCommandError::database(
+                "Database unreadable or corrupt: invalid SQLite header",
+            ));
+        }
+    }
+
+    // Retry once on transient copy/read errors in case another live WAL writer was mid-checkpoint;
+    // return deterministic SchemaError immediately without retrying.
+    match inspect_staged_copy(path, &wal_path, &journal_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.code == crate::tasks::TaskErrorCode::SchemaError => Err(err),
+        Err(_) => {
+            std::thread::sleep(Duration::from_millis(25));
+            inspect_staged_copy(path, &wal_path, &journal_path)
+        }
+    }
 }
 
 fn verify_v1_schema(connection: &Connection) -> Result<(), TaskCommandError> {
@@ -190,36 +319,24 @@ fn verify_v1_schema(connection: &Connection) -> Result<(), TaskCommandError> {
 
 impl Database {
     pub fn open_for_tasks(path: &Path) -> Result<Self, TaskCommandError> {
+        // Validate existing files (and any uncheckpointed WAL/journal sidecars) on a disposable
+        // staged copy first so rejected databases are never opened read-write or checkpointed.
+        preflight_existing_database(path)?;
+
         let mut connection = Connection::open(path)
             .map_err(|e| TaskCommandError::database(format!("Failed to open database: {e}")))?;
         connection
             .busy_timeout(Duration::from_secs(5))
             .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
-        // Reject unknown/corrupt/newer schemas before any persistent pragma or migration.
-        let exists: bool = connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(|e| TaskCommandError::database(format!("Database unreadable or corrupt: {e}")))?;
-        if exists {
-            verify_v1_schema(&connection)?;
-        } else {
-            let count: i64 = connection
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(|e| {
-                    TaskCommandError::database(format!("Database inspection failed: {e}"))
-                })?;
-            if count != 0 {
-                return Err(TaskCommandError::schema(
-                    "Unrecognized database; refusing initialization",
-                ));
-            }
+        // Defense-in-depth: prevent close-time WAL checkpointing if live re-validation rejects.
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(|e| {
+                TaskCommandError::database(format!("Failed to configure checkpoint guard: {e}"))
+            })?;
+
+        let initialized = validate_existing_schema_or_empty(&connection)?;
+        if !initialized {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| {
@@ -238,6 +355,12 @@ impl Database {
                 TaskCommandError::database(format!("Failed to commit schema transaction: {e}"))
             })?;
         }
+        // Database is now verified valid v1; restore normal close-time WAL checkpointing.
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+            .map_err(|e| {
+                TaskCommandError::database(format!("Failed to restore checkpoint behavior: {e}"))
+            })?;
         connection
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
             .map_err(|e| TaskCommandError::database(format!("Failed to configure PRAGMAs: {e}")))?;
