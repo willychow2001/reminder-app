@@ -48,7 +48,7 @@ impl TaskCommandError {
     pub fn invalid_id() -> Self {
         Self {
             code: TaskErrorCode::InvalidId,
-            message: "Task id must be a canonical lowercase UUID string.".into(),
+            message: "Task id must be a canonical lowercase UUID v4 string.".into(),
             field: Some("id".into()),
         }
     }
@@ -174,12 +174,35 @@ pub fn normalize_line_endings(input: &str) -> String {
     input.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// Explicit shared trim predicate matching TypeScript (`TASK_TITLE_EDGE_TRIM_RE`):
+/// Unicode `White_Space` (25 code points) union `U+FEFF` (BOM).
+pub fn is_task_trim_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0009}'..='\u{000D}'
+            | '\u{0020}'
+            | '\u{0085}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
 pub fn validate_task_id(id: &str) -> Result<String, TaskCommandError> {
     if id.len() != 36 {
         return Err(TaskCommandError::invalid_id());
     }
     let parsed = Uuid::parse_str(id).map_err(|_| TaskCommandError::invalid_id())?;
-    if parsed.hyphenated().to_string() != id {
+    if parsed.get_version() != Some(uuid::Version::Random)
+        || parsed.get_variant() != uuid::Variant::RFC4122
+        || parsed.hyphenated().to_string() != id
+    {
         return Err(TaskCommandError::invalid_id());
     }
     Ok(id.to_owned())
@@ -199,7 +222,7 @@ pub fn validate_task_title(raw: &str) -> Result<String, TaskCommandError> {
         ));
     }
     let normalized = normalize_line_endings(raw);
-    let trimmed = normalized.trim();
+    let trimmed = normalized.trim_matches(is_task_trim_char);
     if trimmed.is_empty() {
         return Err(TaskCommandError::validation(
             "Task title cannot be empty.",
@@ -576,8 +599,26 @@ mod tests {
     fn validates_whitespace_overlong_nul_and_chinese_multiline() {
         let (_dir, path, mut db) = temp_db();
 
-        // Empty / whitespace-only titles rejected (including full-width ideographic space).
-        for bad_title in ["", "   ", "\t\r\n  ", "\u{3000}\u{00A0}"] {
+        // Empty / whitespace-only titles rejected (all 26 shared trim code points including U+0085 and U+FEFF).
+        let shared_trim_chars = [
+            '\u{0009}', '\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0020}', '\u{0085}',
+            '\u{00A0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+            '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200A}', '\u{2028}',
+            '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}', '\u{FEFF}',
+        ];
+        for ch in shared_trim_chars {
+            let err = validate_task_title(&ch.to_string()).unwrap_err();
+            assert_eq!(err.code, TaskErrorCode::ValidationError);
+            assert_eq!(err.field.as_deref(), Some("title"));
+            assert_eq!(validate_task_title(&format!("{ch}abc{ch}")).unwrap(), "abc");
+        }
+        for bad_title in [
+            "",
+            "   ",
+            "\t\r\n  ",
+            "\u{3000}\u{00A0}",
+            "\u{0085}\u{FEFF}",
+        ] {
             let err = db
                 .create_task(CreateTaskRequest {
                     title: bad_title.into(),
@@ -587,6 +628,10 @@ mod tests {
             assert_eq!(err.code, TaskErrorCode::ValidationError);
             assert_eq!(err.field.as_deref(), Some("title"));
         }
+        assert_eq!(
+            validate_task_title("\u{0085}\u{FEFF}  買牛奶  \u{FEFF}\u{0085}").unwrap(),
+            "買牛奶"
+        );
 
         // Overlong titles (ASCII, Chinese, emoji > 200 Unicode scalar chars) rejected.
         for overlong in ["a".repeat(201), "測".repeat(201), "📝".repeat(201)] {
@@ -682,6 +727,12 @@ mod tests {
             "not-a-uuid",
             "../reminder.db",
             "'; DROP TABLE tasks; --",
+            "00000000-0000-0000-0000-000000000000", // nil UUID
+            "ffffffff-ffff-ffff-ffff-ffffffffffff", // max UUID
+            "869d62ec-0849-1de2-986d-fce321152b21", // UUID v1
+            "0190f8c0-0000-7000-8000-000000000000", // UUID v7
+            "550e8400-e29b-41d4-0716-446655440000", // non-RFC4122 variant 0
+            "550e8400-e29b-41d4-c716-446655440000", // non-RFC4122 variant c
             &task.id.to_uppercase(),
             &format!(" {} ", task.id),
         ];
@@ -979,23 +1030,35 @@ mod tests {
     #[test]
     fn preserves_existing_v1_schema_columns_on_edit_toggle_and_delete() {
         let (_dir, _path, mut db) = temp_db();
+        let project_id = Uuid::new_v4().to_string();
         let id = Uuid::new_v4().to_string();
         let ts = now();
 
-        // Insert a rich v1 row (simulating existing Electron/Phase 1/Phase 3 columns).
+        db.connection_mut()
+            .execute(
+                "INSERT INTO projects (id, name, status, created_at, updated_at) \
+                 VALUES (?1, 'Work', 'active', ?2, ?2)",
+                params![&project_id, &ts],
+            )
+            .unwrap();
+
+        // Insert a rich v1 row covering all optional Phase 1/3 columns.
         db.connection_mut()
             .execute(
                 "INSERT INTO tasks (\
-                    id, title, raw_input, notes, urgency, status, planned_date, due_kind, \
-                    original_due_date, due_timezone, reminder_at, reminder_timezone, \
-                    reminder_revision, source_namespace, source_id, created_at, updated_at\
+                    id, title, raw_input, notes, project_id, urgency, status, planned_date, \
+                    due_kind, original_due_date, original_due_at, due_timezone, reminder_at, \
+                    reminder_timezone, reminder_revision, snoozed_until, source_namespace, \
+                    source_id, source_revision, source_hash, source_text, source_provenance, \
+                    source_state, created_at, updated_at\
                  ) VALUES (\
-                    ?1, 'Original', 'Original !high @2026-12-20', 'Note', 'emergency', 'open', \
-                    '2026-12-20', 'date', '2026-12-20', 'Asia/Hong_Kong', \
-                    '2026-12-20T09:00:00.000Z', 'Asia/Hong_Kong', 3, 'markdown:plan', 'item-1', \
-                    ?2, ?2\
+                    ?1, 'Original', 'Original !high @2026-12-20', 'Note', ?2, 'emergency', 'open', \
+                    '2026-12-20', 'date', '2026-12-20', NULL, 'Asia/Hong_Kong', \
+                    '2026-12-20T09:00:00.000Z', 'Asia/Hong_Kong', 3, '2026-12-20T09:15:00.000Z', \
+                    'markdown:plan', 'item-1', 'rev-42', 'sha256:abc', '- [ ] Original', \
+                    'plan.md:12', 'active', ?3, ?3\
                  )",
-                params![&id, &ts],
+                params![&id, &project_id, &ts],
             )
             .unwrap();
 
@@ -1013,12 +1076,44 @@ mod tests {
             completed: true,
         })
         .unwrap();
+        db.set_task_completed(SetTaskCompletedRequest {
+            id: id.clone(),
+            completed: false,
+        })
+        .unwrap();
+        let deleted = db
+            .delete_task(DeleteTaskRequest { id: id.clone() })
+            .unwrap();
+        assert!(deleted.deleted);
 
-        let row: (String, String, String, String, String, i64, String, String) = db
+        let preserved: (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = db
             .connection_mut()
             .query_row(
-                "SELECT raw_input, urgency, planned_date, due_kind, original_due_date, \
-                 reminder_revision, source_namespace, source_id FROM tasks WHERE id = ?1",
+                "SELECT raw_input, project_id, urgency, planned_date, due_kind, \
+                 original_due_date, original_due_at, due_timezone, reminder_at, \
+                 reminder_timezone, reminder_revision, snoozed_until, source_namespace, \
+                 source_id, source_revision, source_hash, source_text, source_provenance, \
+                 source_state FROM tasks WHERE id = ?1",
                 [&id],
                 |r| {
                     Ok((
@@ -1030,18 +1125,40 @@ mod tests {
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
+                        r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
+                        r.get(12)?,
+                        r.get(13)?,
+                        r.get(14)?,
+                        r.get(15)?,
+                        r.get(16)?,
+                        r.get(17)?,
+                        r.get(18)?,
                     ))
                 },
             )
             .unwrap();
-        assert_eq!(row.0, "Original !high @2026-12-20");
-        assert_eq!(row.1, "emergency");
-        assert_eq!(row.2, "2026-12-20");
-        assert_eq!(row.3, "date");
-        assert_eq!(row.4, "2026-12-20");
-        assert_eq!(row.5, 3);
-        assert_eq!(row.6, "markdown:plan");
-        assert_eq!(row.7, "item-1");
+        assert_eq!(preserved.0, "Original !high @2026-12-20");
+        assert_eq!(preserved.1.as_deref(), Some(project_id.as_str()));
+        assert_eq!(preserved.2, "emergency");
+        assert_eq!(preserved.3.as_deref(), Some("2026-12-20"));
+        assert_eq!(preserved.4, "date");
+        assert_eq!(preserved.5.as_deref(), Some("2026-12-20"));
+        assert_eq!(preserved.6, None);
+        assert_eq!(preserved.7.as_deref(), Some("Asia/Hong_Kong"));
+        assert_eq!(preserved.8.as_deref(), Some("2026-12-20T09:00:00.000Z"));
+        assert_eq!(preserved.9.as_deref(), Some("Asia/Hong_Kong"));
+        assert_eq!(preserved.10, 3);
+        assert_eq!(preserved.11.as_deref(), Some("2026-12-20T09:15:00.000Z"));
+        assert_eq!(preserved.12.as_deref(), Some("markdown:plan"));
+        assert_eq!(preserved.13.as_deref(), Some("item-1"));
+        assert_eq!(preserved.14.as_deref(), Some("rev-42"));
+        assert_eq!(preserved.15.as_deref(), Some("sha256:abc"));
+        assert_eq!(preserved.16.as_deref(), Some("- [ ] Original"));
+        assert_eq!(preserved.17.as_deref(), Some("plan.md:12"));
+        assert_eq!(preserved.18.as_deref(), Some("active"));
 
         // Also ensure dropped v1 tasks can be reopened via set_task_completed(false).
         let dropped_id = Uuid::new_v4().to_string();
@@ -1222,7 +1339,8 @@ mod tests {
         blocker.execute_batch("ROLLBACK;").unwrap();
         drop(blocker);
 
-        // 4. Incomplete v1 schema (schema_migrations=1 but missing tasks table) rejected with SchemaError.
+        // 4. Incomplete v1 schema fixtures rejected with SchemaError BEFORE WAL mutation.
+        // 4a. Missing tasks table despite schema_migrations=1.
         let incomplete_path = dir.path().join("incomplete-v1.db");
         let raw = Connection::open(&incomplete_path).unwrap();
         raw.execute_batch(
@@ -1231,11 +1349,70 @@ mod tests {
         )
         .unwrap();
         drop(raw);
+        let before_bytes = std::fs::read(&incomplete_path).unwrap();
         let schema_err = match Database::open_for_tasks(&incomplete_path) {
             Ok(_) => panic!("expected incomplete v1 schema to be rejected"),
             Err(err) => err,
         };
         assert_eq!(schema_err.code, TaskErrorCode::SchemaError);
+        assert_eq!(std::fs::read(&incomplete_path).unwrap(), before_bytes);
+
+        // 4b. Partial tasks table (9 columns only, missing urgency/due_kind/reminder_revision)
+        // and stub companion tables must be rejected without switching DELETE journal mode to WAL.
+        let partial_path = dir.path().join("partial-v1-columns.db");
+        let raw = Connection::open(&partial_path).unwrap();
+        raw.execute_batch(
+            "CREATE TABLE schema_migrations(version INTEGER); \
+             INSERT INTO schema_migrations VALUES (1); \
+             CREATE TABLE projects(id TEXT); \
+             CREATE TABLE task_local_overrides(id TEXT); \
+             CREATE TABLE reminder_deliveries(id TEXT); \
+             CREATE TABLE app_settings(id TEXT); \
+             CREATE TABLE tasks(id TEXT, title TEXT, raw_input TEXT, notes TEXT, status TEXT, \
+               created_at TEXT, updated_at TEXT, completed_at TEXT, deleted_at TEXT);",
+        )
+        .unwrap();
+        let initial_mode: String = raw
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(initial_mode.to_lowercase(), "delete");
+        drop(raw);
+        let partial_before_bytes = std::fs::read(&partial_path).unwrap();
+        let partial_err = match Database::open_for_tasks(&partial_path) {
+            Ok(_) => panic!("expected partial-column v1 schema to be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(partial_err.code, TaskErrorCode::SchemaError);
+        assert_eq!(std::fs::read(&partial_path).unwrap(), partial_before_bytes);
+        assert!(!partial_path.with_extension("db-wal").exists());
+        let ro_check =
+            Connection::open_with_flags(&partial_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        let after_mode: String = ro_check
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after_mode.to_lowercase(), "delete");
+        drop(ro_check);
+
+        // 4c. Full v1 tables but missing required index must also be rejected without mutating DB.
+        let missing_idx_path = dir.path().join("missing-v1-index.db");
+        let raw = Connection::open(&missing_idx_path).unwrap();
+        raw.execute_batch(include_str!("schema-v1.sql")).unwrap();
+        raw.execute(
+            "INSERT INTO schema_migrations VALUES (1, 'initial_phase1_schema', '2026-12-16T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+        raw.execute_batch("DROP INDEX idx_tasks_status_planned_date;")
+            .unwrap();
+        drop(raw);
+        let idx_before_bytes = std::fs::read(&missing_idx_path).unwrap();
+        let idx_err = match Database::open_for_tasks(&missing_idx_path) {
+            Ok(_) => panic!("expected missing-index v1 schema to be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(idx_err.code, TaskErrorCode::SchemaError);
+        assert_eq!(std::fs::read(&missing_idx_path).unwrap(), idx_before_bytes);
 
         // 5. Unwritable path (parent is a regular file) fails cleanly with DatabaseError.
         let file_blocker = dir.path().join("not-a-dir");
@@ -1245,5 +1422,55 @@ mod tests {
             Err(err) => err,
         };
         assert_eq!(unwritable_err.code, TaskErrorCode::DatabaseError);
+    }
+
+    #[test]
+    fn handles_same_task_contention_across_threads() {
+        let (_dir, path, mut db) = temp_db();
+        let target = db
+            .create_task(CreateTaskRequest {
+                title: "共享任務".into(),
+                notes: Some("初始備註".into()),
+            })
+            .unwrap();
+        let shared = Arc::new(Mutex::new(db));
+        let mut handles = Vec::new();
+        for worker in 0..4 {
+            let shared_clone = Arc::clone(&shared);
+            let task_id = target.id.clone();
+            handles.push(thread::spawn(move || {
+                for step in 0..10 {
+                    let mut guard = shared_clone.lock().unwrap();
+                    guard
+                        .update_task(UpdateTaskRequest {
+                            id: task_id.clone(),
+                            title: Some(format!("共享任務 w{worker}-{step}")),
+                            notes: Some(format!("行1 w{worker}\n行2 {step}")),
+                        })
+                        .unwrap();
+                    guard
+                        .set_task_completed(SetTaskCompletedRequest {
+                            id: task_id.clone(),
+                            completed: step % 2 == 0,
+                        })
+                        .unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        drop(shared);
+
+        let mut reopened = Database::open_for_tasks(&path).unwrap();
+        let listed = reopened.list_tasks(ListTasksRequest::default()).unwrap();
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.tasks[0].id, target.id);
+        assert!(listed.tasks[0].title.starts_with("共享任務 w"));
+        assert_eq!(listed.tasks[0].completed, listed.tasks[0].status == "done");
+        assert_eq!(
+            listed.tasks[0].completed,
+            listed.tasks[0].completed_at.is_some()
+        );
     }
 }

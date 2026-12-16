@@ -6,7 +6,7 @@ Status: Implemented on working branch (pending independent verification). Scope 
 
 - Uses the existing frozen SQLite v1 schema (`src-tauri/src/schema-v1.sql`, `schema_migrations.version = 1`), kept equivalent to `src/main/db/migrations.ts` and verified by automated drift tests.
 - Database initialization runs inside an explicit `BEGIN IMMEDIATE` transaction (`TransactionBehavior::Immediate`) with `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, and a 5-second `busy_timeout`.
-- Opening an existing database validates `schema_migrations` (`MIN(version) = MAX(version) = 1`), all six v1 tables, and required `tasks` columns before applying persistent pragmas or writes. Corrupt, unrecognized, incomplete, or newer-schema databases are rejected without resetting or migrating.
+- Opening an existing database runs `PRAGMA quick_check`, validates `schema_migrations` (`COUNT(*) = 1`, `MIN(version) = MAX(version) = 1`), all six frozen v1 tables with every v1 column, and all eight v1 indexes before applying persistent pragmas (`PRAGMA journal_mode = WAL`) or writes. Corrupt, unrecognized, incomplete, or newer-schema databases are rejected with `SCHEMA_ERROR` without mutating the file or switching journal mode to WAL.
 - M1.1 task storage uses a dedicated isolated file (`<app_local_data_dir>/tasks/reminder-tasks.db` beneath the Tauri preview identity `com.vismed.reminder.tauri.preview`). It is separate from both the Electron database and the Phase 1 diagnostic probe database (`phase1-isolated/reminder-probe.db`).
 - All writes (`create_task`, `update_task`, `delete_task`, `set_task_completed`) execute inside `BEGIN IMMEDIATE` transactions on Tauri's blocking thread pool behind a serialized `Mutex`; `list_tasks` reads a consistent snapshot (`count` + page rows) inside a `DEFERRED` read transaction.
 - Editing, completing, uncompleting, or soft-deleting a task updates only its owned columns and preserves all pre-existing v1 fields (`raw_input` when previously distinct from `title`, `project_id`, `urgency`, `planned_date`, `due_kind`, `original_due_*`, `reminder_*`, `source_*`).
@@ -14,8 +14,8 @@ Status: Implemented on working branch (pending independent verification). Scope 
 ## Shared contract (`src/shared/tasks.ts` <-> `src-tauri/src/tasks.rs`)
 
 ### `TaskItem`
-- `id`: canonical lowercase UUID v4 string
-- `title`: trimmed non-empty string (`1..=200` Unicode scalar characters, `\r\n`/`\r` normalized to `\n`, no NUL or lone surrogates)
+- `id`: canonical lowercase RFC 4122 UUID v4 string (`xxxxxxxx-xxxx-4xxx-[89ab]xxx-xxxxxxxxxxxx`; non-v4 / nil / wrong-variant / uppercase IDs are rejected with `INVALID_ID` in both TypeScript and Rust)
+- `title`: non-empty string (`1..=200` Unicode scalar characters, `\r\n`/`\r` normalized to `\n`, leading/trailing edges trimmed by the explicit shared 26-code-point set `Unicode White_Space ∪ {U+FEFF}`, no NUL or lone surrogates)
 - `notes`: string (`0..=4000` Unicode scalar characters, `\r\n`/`\r` normalized to `\n`, internal indentation and blank lines preserved, no NUL or lone surrogates)
 - `status`: `'open' | 'done' | 'dropped'`
 - `completed`: boolean (`status === 'done'`)
@@ -31,6 +31,8 @@ Status: Implemented on working branch (pending independent verification). Scope 
 
 ### Structured error codes (`TaskCommandError`)
 `VALIDATION_ERROR`, `INVALID_ID`, `NOT_FOUND`, `DATABASE_ERROR`, `SCHEMA_ERROR`, `PERMISSION_DENIED`, `RUNTIME_UNAVAILABLE`.
+- Application-level validation, domain, schema, and database failures return structured `TaskCommandError` JSON (`{ code, message, field? }`).
+- Direct IPC calls with unknown fields or wrong JSON types are rejected by Tauri's serde extractor (`#[serde(deny_unknown_fields)]`) before handler execution; `tauriBridge.ts` validates requests upfront and normalizes both Rust `TaskCommandError` payloads and Tauri transport/ACL rejections into `TaskContractError`.
 
 ## Security boundary
 - All five task commands are registered in `src-tauri/build.rs`, grouped under `allow-task-crud` in `src-tauri/permissions/shell.toml`, and granted solely to the local `main` window in `src-tauri/capabilities/main.json`.

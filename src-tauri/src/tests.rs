@@ -238,17 +238,54 @@ fn native_ipc_enforces_generated_capabilities() {
     assert_eq!(duplicate_delete["deleted"], false);
     assert_eq!(duplicate_delete["alreadyDeleted"], true);
 
-    // Structured validation error and unknown-field rejection on task commands.
-    let bad_id_err = get_ipc_response(
+    // Structured validation error (malformed ID, nil non-v4 UUID, U+0085/U+FEFF empty title)
+    // and unknown-field rejection on task commands.
+    for bad_id in ["../bad-id", "00000000-0000-0000-0000-000000000000"] {
+        let bad_id_err = get_ipc_response(
+            &main,
+            json_request(
+                "delete_task",
+                "http://tauri.localhost",
+                serde_json::json!({ "request": { "id": bad_id } }),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(bad_id_err["code"], "INVALID_ID");
+    }
+    for blank_title in ["\u{0085}", "\u{FEFF}"] {
+        let blank_err = get_ipc_response(
+            &main,
+            json_request(
+                "create_task",
+                "http://tauri.localhost",
+                serde_json::json!({ "request": { "title": blank_title } }),
+            ),
+        )
+        .unwrap_err();
+        assert_eq!(blank_err["code"], "VALIDATION_ERROR");
+        assert_eq!(blank_err["field"], "title");
+    }
+    let trimmed_edge = get_ipc_response(
+        &main,
+        json_request(
+            "create_task",
+            "http://tauri.localhost",
+            serde_json::json!({ "request": { "title": "\u{0085}\u{FEFF}abc\u{FEFF}\u{0085}" } }),
+        ),
+    )
+    .expect("shared Unicode trim should normalize U+0085 and U+FEFF edges")
+    .deserialize::<serde_json::Value>()
+    .unwrap();
+    assert_eq!(trimmed_edge["title"], "abc");
+    get_ipc_response(
         &main,
         json_request(
             "delete_task",
             "http://tauri.localhost",
-            serde_json::json!({ "request": { "id": "../bad-id" } }),
+            serde_json::json!({ "request": { "id": trimmed_edge["id"] } }),
         ),
     )
-    .unwrap_err();
-    assert_eq!(bad_id_err["code"], "INVALID_ID");
+    .expect("cleanup trimmed_edge task");
 
     // Rapid sequential IPC operations and restricted pagination.
     for idx in 0..12 {

@@ -31,10 +31,29 @@ describe('M1.1 shared task data contract', () => {
     expect(countUnicodeChars('📝'.repeat(200))).toBe(200);
   });
 
-  it('rejects empty, whitespace-only, full-width space, NUL, lone surrogate, and overlong titles', () => {
-    for (const bad of ['', '   ', '\t\r\n ', '\u3000\u00A0', 'bad\0title', 'bad\uD800surrogate']) {
+  it('rejects empty, whitespace-only, U+0085/U+FEFF, NUL, lone surrogate, and overlong titles', () => {
+    const sharedTrimChars = [
+      '\u0009', '\u000A', '\u000B', '\u000C', '\u000D', '\u0020', '\u0085', '\u00A0',
+      '\u1680', '\u2000', '\u2001', '\u2002', '\u2003', '\u2004', '\u2005', '\u2006',
+      '\u2007', '\u2008', '\u2009', '\u200A', '\u2028', '\u2029', '\u202F', '\u205F',
+      '\u3000', '\uFEFF',
+    ];
+    for (const ch of sharedTrimChars) {
+      expect(() => validateTaskTitle(ch)).toThrowError(TaskContractError);
+      expect(validateTaskTitle(`${ch}abc${ch}`)).toBe('abc');
+    }
+    for (const bad of [
+      '',
+      '   ',
+      '\t\r\n ',
+      '\u3000\u00A0',
+      '\u0085\uFEFF',
+      'bad\0title',
+      'bad\uD800surrogate',
+    ]) {
       expect(() => validateTaskTitle(bad)).toThrowError(TaskContractError);
     }
+    expect(validateTaskTitle('\u0085\uFEFF  買牛奶  \uFEFF\u0085')).toBe('買牛奶');
     expect(() => validateTaskTitle('a'.repeat(TASK_TITLE_MAX_CHARS + 1))).toThrow(/exceeds 200/);
     expect(() => validateTaskTitle('測'.repeat(TASK_TITLE_MAX_CHARS + 1))).toThrow(/exceeds 200/);
     expect(() => validateTaskTitle('📝'.repeat(TASK_TITLE_MAX_CHARS + 1))).toThrow(/exceeds 200/);
@@ -53,14 +72,27 @@ describe('M1.1 shared task data contract', () => {
     expect(() => validateTaskNotes('bad\uDC00note')).toThrowError(TaskContractError);
   });
 
-  it('validates canonical lowercase UUIDs strictly', () => {
-    expect(validateTaskId(VALID_ID)).toBe(VALID_ID);
+  it('validates canonical lowercase RFC 4122 UUID v4 strictly', () => {
+    for (const valid of [
+      VALID_ID,
+      '00000000-0000-4000-8000-000000000000',
+      '12345678-1234-4123-9123-123456789abc',
+      'abcdef01-2345-4678-b9ab-cdef01234567',
+    ]) {
+      expect(validateTaskId(valid)).toBe(valid);
+    }
     for (const bad of [
       '',
       '   ',
       'not-a-uuid',
       '../reminder.db',
       "'; DROP TABLE tasks; --",
+      '00000000-0000-0000-0000-000000000000', // nil UUID
+      'ffffffff-ffff-ffff-ffff-ffffffffffff', // max UUID
+      '869d62ec-0849-1de2-986d-fce321152b21', // UUID v1
+      '0190f8c0-0000-7000-8000-000000000000', // UUID v7
+      '550e8400-e29b-41d4-0716-446655440000', // NCS variant (not RFC 4122)
+      '550e8400-e29b-41d4-c716-446655440000', // Microsoft variant (not RFC 4122)
       VALID_ID.toUpperCase(),
       ` ${VALID_ID} `,
       123,

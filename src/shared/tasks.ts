@@ -98,7 +98,11 @@ export interface SetTaskCompletedRequest {
   completed: boolean;
 }
 
-const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const CANONICAL_UUID_V4_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+// Explicit shared trim set matching Rust: Unicode White_Space (25 code points) union U+FEFF (BOM).
+const TASK_TITLE_EDGE_TRIM_RE =
+  /^[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]+|[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]+$/g;
 const VALID_TASK_STATUSES = new Set<TaskStatus>(['open', 'done', 'dropped']);
 const VALID_LIST_FILTERS = new Set<TaskListFilter>(['all', 'open', 'completed']);
 const VALID_ERROR_CODES = new Set<TaskErrorCode>([
@@ -175,11 +179,15 @@ export function normalizeLineEndings(text: string): string {
   return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
+export function trimTaskTitleEdges(text: string): string {
+  return text.replace(TASK_TITLE_EDGE_TRIM_RE, '');
+}
+
 export function validateTaskId(id: unknown): string {
-  if (typeof id !== 'string' || !CANONICAL_UUID_RE.test(id)) {
+  if (typeof id !== 'string' || !CANONICAL_UUID_V4_RE.test(id)) {
     throw new TaskContractError(
       'INVALID_ID',
-      'Task id must be a canonical lowercase UUID string.',
+      'Task id must be a canonical lowercase UUID v4 string.',
       'id',
     );
   }
@@ -204,7 +212,7 @@ export function validateTaskTitle(title: unknown): string {
       'title',
     );
   }
-  const normalized = normalizeLineEndings(title).trim();
+  const normalized = trimTaskTitleEdges(normalizeLineEndings(title));
   if (normalized.length === 0) {
     throw new TaskContractError('VALIDATION_ERROR', 'Task title cannot be empty.', 'title');
   }

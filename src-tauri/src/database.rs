@@ -13,25 +13,90 @@ use std::{
     time::Duration,
 };
 
-const REQUIRED_V1_TABLES: [&str; 6] = [
-    "schema_migrations",
-    "projects",
-    "tasks",
-    "task_local_overrides",
-    "reminder_deliveries",
-    "app_settings",
+const REQUIRED_V1_TABLE_COLUMNS: [(&str, &[&str]); 6] = [
+    ("schema_migrations", &["version", "name", "applied_at"]),
+    (
+        "projects",
+        &[
+            "id",
+            "name",
+            "source_namespace",
+            "source_id",
+            "root_path",
+            "source_revision",
+            "source_hash",
+            "status",
+            "created_at",
+            "updated_at",
+            "deleted_at",
+        ],
+    ),
+    (
+        "tasks",
+        &[
+            "id",
+            "title",
+            "raw_input",
+            "notes",
+            "project_id",
+            "urgency",
+            "status",
+            "planned_date",
+            "due_kind",
+            "original_due_date",
+            "original_due_at",
+            "due_timezone",
+            "reminder_at",
+            "reminder_timezone",
+            "reminder_revision",
+            "snoozed_until",
+            "source_namespace",
+            "source_id",
+            "source_revision",
+            "source_hash",
+            "source_text",
+            "source_provenance",
+            "source_state",
+            "created_at",
+            "updated_at",
+            "completed_at",
+            "deleted_at",
+        ],
+    ),
+    (
+        "task_local_overrides",
+        &[
+            "task_id",
+            "local_status",
+            "dismissed_at",
+            "previous_status",
+            "previous_completed_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "reminder_deliveries",
+        &[
+            "delivery_key",
+            "task_id",
+            "reminder_revision",
+            "scheduled_for",
+            "delivered_at",
+            "delivery_kind",
+        ],
+    ),
+    ("app_settings", &["key", "value_json", "updated_at"]),
 ];
 
-const REQUIRED_TASK_COLUMNS: [&str; 9] = [
-    "id",
-    "title",
-    "raw_input",
-    "notes",
-    "status",
-    "created_at",
-    "updated_at",
-    "completed_at",
-    "deleted_at",
+const REQUIRED_V1_INDEXES: [&str; 8] = [
+    "idx_projects_source_unique",
+    "idx_tasks_source_unique",
+    "idx_tasks_status_planned_date",
+    "idx_tasks_status_due_date",
+    "idx_tasks_status_due_at",
+    "idx_tasks_reminder_at",
+    "idx_tasks_project_id",
+    "idx_reminder_deliveries_task_id",
 ];
 
 pub fn now() -> String {
@@ -44,19 +109,24 @@ pub struct Database {
 }
 
 fn verify_v1_schema(connection: &Connection) -> Result<(), TaskCommandError> {
-    let version: i64 = connection
+    let quick_check: String = connection
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| TaskCommandError::database(format!("Database integrity check failed: {e}")))?;
+    if quick_check != "ok" {
+        return Err(TaskCommandError::schema(format!(
+            "Database integrity check failed: {quick_check}"
+        )));
+    }
+
+    let (count, max_version, min_version): (i64, i64, Option<i64>) = connection
         .query_row(
-            "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+            "SELECT COUNT(*), COALESCE(MAX(version),0), MIN(version) FROM schema_migrations",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .map_err(|e| TaskCommandError::schema(format!("Failed to read schema version: {e}")))?;
-    let min_version: Option<i64> = connection
-        .query_row("SELECT MIN(version) FROM schema_migrations", [], |r| {
-            r.get(0)
-        })
-        .map_err(|e| TaskCommandError::schema(format!("Failed to verify schema history: {e}")))?;
-    if version != TASK_SCHEMA_VERSION || min_version != Some(TASK_SCHEMA_VERSION) {
+    if count != 1 || max_version != TASK_SCHEMA_VERSION || min_version != Some(TASK_SCHEMA_VERSION)
+    {
         return Err(TaskCommandError::schema(
             "Unsupported database schema; no migration performed",
         ));
@@ -70,26 +140,48 @@ fn verify_v1_schema(connection: &Connection) -> Result<(), TaskCommandError> {
         .map_err(|e| TaskCommandError::schema(format!("Failed to query schema tables: {e}")))?
         .collect::<rusqlite::Result<HashSet<_>>>()
         .map_err(|e| TaskCommandError::schema(format!("Failed to read schema tables: {e}")))?;
-    for table in REQUIRED_V1_TABLES {
+
+    for (table, required_columns) in REQUIRED_V1_TABLE_COLUMNS {
         if !existing_tables.contains(table) {
             return Err(TaskCommandError::schema(format!(
                 "Incomplete v1 database schema: missing table '{table}'"
             )));
         }
+        let mut col_stmt = connection
+            .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+            .map_err(|e| {
+                TaskCommandError::schema(format!("Failed to inspect '{table}' columns: {e}"))
+            })?;
+        let existing_cols: HashSet<String> = col_stmt
+            .query_map([], |r| r.get(1))
+            .map_err(|e| {
+                TaskCommandError::schema(format!("Failed to query '{table}' columns: {e}"))
+            })?
+            .collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(|e| {
+                TaskCommandError::schema(format!("Failed to read '{table}' columns: {e}"))
+            })?;
+        for column in required_columns {
+            if !existing_cols.contains(*column) {
+                return Err(TaskCommandError::schema(format!(
+                    "Incomplete v1 database schema: table '{table}' missing column '{column}'"
+                )));
+            }
+        }
     }
 
-    let mut col_stmt = connection
-        .prepare("PRAGMA table_info(tasks)")
-        .map_err(|e| TaskCommandError::schema(format!("Failed to inspect tasks columns: {e}")))?;
-    let existing_cols: HashSet<String> = col_stmt
-        .query_map([], |r| r.get(1))
-        .map_err(|e| TaskCommandError::schema(format!("Failed to query tasks columns: {e}")))?
+    let mut idx_stmt = connection
+        .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'")
+        .map_err(|e| TaskCommandError::schema(format!("Failed to inspect schema indexes: {e}")))?;
+    let existing_indexes: HashSet<String> = idx_stmt
+        .query_map([], |r| r.get(0))
+        .map_err(|e| TaskCommandError::schema(format!("Failed to query schema indexes: {e}")))?
         .collect::<rusqlite::Result<HashSet<_>>>()
-        .map_err(|e| TaskCommandError::schema(format!("Failed to read tasks columns: {e}")))?;
-    for column in REQUIRED_TASK_COLUMNS {
-        if !existing_cols.contains(column) {
+        .map_err(|e| TaskCommandError::schema(format!("Failed to read schema indexes: {e}")))?;
+    for index in REQUIRED_V1_INDEXES {
+        if !existing_indexes.contains(index) {
             return Err(TaskCommandError::schema(format!(
-                "Incomplete v1 tasks table: missing column '{column}'"
+                "Incomplete v1 database schema: missing index '{index}'"
             )));
         }
     }
