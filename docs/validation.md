@@ -1,5 +1,7 @@
 # Phase 1 shell validation
 
+The SQLite/Windows notification extension is documented in [Tauri native probes](tauri-native-probes.md). The read-only-shell results below are historical and precede that extension.
+
 Checked on Windows x64, 2026-12-16. This validates the additive Tauri shell, not the deferred native diagnostics or Phase 2 product.
 
 | Check | Result |

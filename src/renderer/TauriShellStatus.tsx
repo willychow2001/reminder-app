@@ -21,14 +21,15 @@ export function TauriShellStatus() {
         <div className="notice-title-row">
           <span className="status-badge status-warn">TAURI PHASE 1 SHELL</span>
           <span className="notice-title">
-            {error ? 'Rust bridge unavailable' : status ? 'Rust bridge connected (read-only)' : 'Connecting to Rust…'}
+            {error ? 'Rust bridge unavailable' : status ? 'Rust bridge connected' : 'Connecting to Rust…'}
           </span>
         </div>
         {status && <p className="notice-body">Reminder v{status.appVersion} · {status.platform} ({status.arch}) · protocol {status.protocolVersion}</p>}
         {error && <p className="probe-error">{error}</p>}
         <p className="notice-body">
-          NOT PORTED: SQLite, backup/restore, secret storage, Windows toast, single-instance focus and Electron security diagnostics.
-          These checks are disabled and have no Tauri PASS result. No reminder data is opened or migrated.
+          SQLite and backup/restore probes use isolated Tauri preview data. Windows toast reports API acceptance;
+          visible banners and click focus require Windows verification. Refresh after clicking a toast.
+          NOT PORTED: secret storage, single-instance focus and Electron security diagnostics. Electron data is never opened or migrated.
         </p>
       </div>
     </div>

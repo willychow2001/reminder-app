@@ -18,17 +18,17 @@ pub fn shell_status() -> ShellStatus {
         app_version: env!("CARGO_PKG_VERSION"),
         platform: std::env::consts::OS,
         arch: std::env::consts::ARCH,
-        diagnostics: "not-ported",
+        diagnostics: "sqlite-toast",
     }
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn status_never_claims_diagnostics_are_implemented() {
+    fn status_identifies_scoped_diagnostics() {
         let result = super::shell_status();
         assert_eq!(result.protocol_version, 1);
         assert_eq!(result.runtime, "tauri");
-        assert_eq!(result.diagnostics, "not-ported");
+        assert_eq!(result.diagnostics, "sqlite-toast");
     }
 }

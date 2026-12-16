@@ -8,12 +8,17 @@ import { TauriShellStatus } from '../src/renderer/TauriShellStatus';
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
 describe('Tauri shell boundary', () => {
-  it('marks all native probes as unported and disables them', () => {
+  it('keeps the Rust schema equivalent to the frozen Electron migration', () => {
+    const source = read('src/main/db/migrations.ts');
+    const sql = source.match(/upSql: `([\s\S]*?)`/)?.[1];
+    expect(read('src-tauri/src/schema-v1.sql').trim()).toBe(sql?.trim());
+  });
+  it('ports three diagnostics while retaining unported safeStorage and browser gating', () => {
     const html = renderToStaticMarkup(createElement(App, { shellKind: 'tauri', shellNotice: createElement(TauriShellStatus) }));
     expect(html).toContain('TAURI PHASE 1 SHELL');
     expect(html).toContain('Connecting to Rust');
     expect(html).not.toContain('Rust bridge connected');
-    expect(html.match(/>NOT PORTED<\/span>/g)).toHaveLength(4);
+    expect(html.match(/>NOT PORTED<\/span>/g)).toHaveLength(1);
     expect(html.match(/class="btn btn-primary" disabled=""/g)).toHaveLength(4);
     expect(html).toContain('Lock: NOT PORTED');
     expect(html).not.toContain('PRELOAD UNAVAILABLE');
@@ -37,9 +42,11 @@ describe('Tauri shell boundary', () => {
     expect(capability.windows).toEqual(['main']);
     expect(capability.local).toBe(true);
     expect(capability.remote).toBeUndefined();
-    expect(capability.permissions).toEqual(['allow-shell-status']);
+    expect(capability.permissions).toEqual(['allow-shell-status', 'allow-phase1-probes']);
     expect(read('src-tauri/permissions/shell.toml')).toContain('commands.allow = ["get_shell_status"]');
-    expect(read('src-tauri/build.rs')).toContain('.commands(&["get_shell_status"])');
+    for (const command of ['get_shell_status', 'run_sqlite_probe', 'run_backup_probe', 'send_test_toast', 'get_toast_status']) {
+      expect(read('src-tauri/build.rs')).toContain(`"${command}"`);
+    }
     expect(config.build.frontendDist).toBe('../dist/tauri-renderer');
     expect(config.build.devUrl).toBeUndefined();
     expect(config.identifier).not.toBe('com.vismed.reminder');

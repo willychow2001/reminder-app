@@ -5,9 +5,9 @@ A Windows feasibility prototype with an existing Electron implementation and an 
 ## Runtime boundaries
 
 - **Electron:** the original default entry and build, including SQLite, online backup, secret-storage and notification feasibility probes.
-- **Tauri:** a separate preview identity and renderer build, exposing only the read-only `get_shell_status` command to bundled content in the `main` window. No filesystem, SQL, HTTP, process, shell or notification plugins are enabled.
-- Tauri's SQLite, backup, secret storage, notification, single-instance and Electron-specific diagnostics are **NOT PORTED**. Their UI remains disabled; a successful metadata response does not imply these features work.
-- No migration connects the two runtimes. The Tauri preview never opens the Electron reminder database or secret store.
+- **Tauri:** a separate preview identity and renderer build with narrow Rust commands for metadata, isolated SQLite write/read, online backup/restore diagnostics, Windows test notifications and notification status. Only bundled content in the `main` window has permission. No renderer filesystem, SQL, HTTP, process or shell access is enabled.
+- Tauri secret storage, single-instance and Electron-specific diagnostics remain **NOT PORTED**. The SQLite/backup/toast buttons use Rust; the Electron path retains its original behavior and layout.
+- No migration connects the two runtimes. The Tauri preview never opens the Electron reminder database or secret store. Its sample database is under the preview's local app-data directory, `phase1-isolated/reminder-probe.db`; backup restores target fresh temporary databases only.
 
 ## Development
 
@@ -44,8 +44,10 @@ npm run tauri:build
 
 The Tauri preview uses identifier `com.vismed.reminder.tauri.preview`, distinct from Electron's `com.vismed.reminder`. Electron packaging explicitly includes only its own renderer/main/preload output, even after a Tauri build.
 
+Before sending a preview notification, inspect its user-level identity with `powershell.exe -NoProfile -File scripts/preview-toast-identity.ps1 -Action Status`. Explicitly register it with `-Action Register` when desired; `-WhatIf` previews the change. This creates only the preview's HKCU AppUserModelId registration, using the icon in this checkout, and does not install the application. Undo the owned registration with `-Action Unregister`. See [native probe validation](docs/tauri-native-probes.md) for boundaries and remaining manual checks.
+
 ## Validation scope
 
-JavaScript tests cover scheduling, SQLite behavior, tokens, Electron IPC/notification contracts, and the Tauri adapter/UI boundary. Rust tests cover the metadata contract and native IPC dispatch using the compiled capability manifest with Tauri's mock window runtime: bundled main-window metadata is allowed; another window, an external origin, ungranted core commands and an unported probe are denied.
+JavaScript tests cover scheduling, SQLite behavior, tokens, Electron IPC/notification contracts, and the Tauri adapter/UI boundary. Rust tests cover disk persistence, online WAL backup and scratch restore, schema/corruption rejection, overlapping notification callbacks and compiled native IPC permissions. Another window, external origin, ungranted core commands, arbitrary SQL and malformed toast requests are denied.
 
-These automated tests do not claim that Tauri's unported platform features are implemented. No release, updater or production deployment is configured for the Tauri shell.
+Windows toast API acceptance is reported separately from observed banner display. Click callbacks attempt to unminimize, show and focus the running main window; use Refresh Snapshot after a click to inspect the latest result. Callbacks update their own notification IDs, so an older click cannot replace the latest toast status. Background app activation after exit and installed AUMID/shortcut behavior require separate verification; the preview build has no installer. No release, updater or production deployment is configured for the Tauri shell.

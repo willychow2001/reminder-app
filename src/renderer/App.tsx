@@ -1,4 +1,6 @@
 import { Fragment, type Dispatch, type ReactNode, type SetStateAction, useCallback, useEffect, useRef, useState } from 'react';
+import { tauriAvailable, runTauriSqliteProbe, runTauriBackupProbe, sendTauriToast, readTauriToast, type TauriToastResult } from './tauriBridge';
+import { TauriToastStatus } from './TauriToastStatus';
 import {
   APP_USER_MODEL_ID,
   type BackupRestoreProbeResult,
@@ -232,6 +234,7 @@ function ProbeCard({
   fields,
   onRun,
   notPorted = false,
+  statusBadge,
 }: {
   id: string;
   title: string;
@@ -244,6 +247,7 @@ function ProbeCard({
   fields: readonly DiagnosticField[];
   onRun: () => void;
   notPorted?: boolean;
+  statusBadge?: ReactNode;
 }) {
   return (
     <article className="probe-card" aria-labelledby={id} aria-busy={running}>
@@ -254,7 +258,7 @@ function ProbeCard({
           </h3>
           <p className="probe-subtitle">{subtitle}</p>
         </div>
-        <ProbeStatusBadge running={running} ok={ok} hasError={Boolean(errorText)} notPorted={notPorted} />
+        {statusBadge ?? <ProbeStatusBadge running={running} ok={ok} hasError={Boolean(errorText)} notPorted={notPorted} />}
       </div>
 
       <div className="probe-actions">
@@ -301,9 +305,9 @@ async function executeProbe<T>(
 export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'electron' | 'tauri'; shellNotice?: ReactNode }) {
   const isTauriShell = shellKind === 'tauri';
   const [theme, setTheme] = useState<ThemePreference>('system');
-  const [apiAvailable] = useState<boolean>(() => !isTauriShell && typeof window !== 'undefined' && Boolean(window.reminderApi));
+  const [apiAvailable] = useState<boolean>(() => typeof window !== 'undefined' && (isTauriShell ? tauriAvailable() : Boolean(window.reminderApi)));
   const [snapshot, setSnapshot] = useState<Phase1DiagnosticsSnapshot | null>(null);
-  const [snapshotLoading, setSnapshotLoading] = useState<boolean>(apiAvailable);
+  const [snapshotLoading, setSnapshotLoading] = useState<boolean>(!isTauriShell && apiAvailable);
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
 
   const [sqliteProbe, setSqliteProbe] = useState<ProbeState<SqliteProbeResult>>(INITIAL_PROBE_STATE);
@@ -349,6 +353,19 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
   }, []);
 
   const refreshSnapshot = useCallback(async () => {
+    if (isTauriShell) {
+      setSnapshotLoading(true);
+      try {
+        const next = await readTauriToast();
+        if (next) setToastProbe((prev) => {
+          const current = prev.result as TauriToastResult | null;
+          return current?.notificationId === next.notificationId ? { ...prev, result: next } : prev;
+        });
+        setSnapshotError(null);
+      } catch (err) { setSnapshotError(formatError(err)); }
+      finally { setSnapshotLoading(false); }
+      return;
+    }
     const api = window.reminderApi;
     if (isTauriShell || !api) {
       return;
@@ -404,16 +421,18 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
   }, [applySnapshot, isTauriShell]);
 
   const handleRunSqlite = useCallback(() => {
+    if (isTauriShell) { void executeProbe(setSqliteProbe, runTauriSqliteProbe); return; }
     const api = window.reminderApi;
     if (!api) return;
     void executeProbe(setSqliteProbe, () => api.runSqliteProbe({ label: 'Phase 1 renderer write/read probe' }));
-  }, []);
+  }, [isTauriShell]);
 
   const handleRunBackup = useCallback(() => {
+    if (isTauriShell) { void executeProbe(setBackupProbe, runTauriBackupProbe); return; }
     const api = window.reminderApi;
     if (!api) return;
     void executeProbe(setBackupProbe, () => api.runBackupProbe());
-  }, []);
+  }, [isTauriShell]);
 
   const handleRunSafeStorage = useCallback(() => {
     const api = window.reminderApi;
@@ -422,6 +441,7 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
   }, []);
 
   const handleRunToast = useCallback(() => {
+    if (isTauriShell) { void executeProbe<ToastProbeResult>(setToastProbe, () => sendTauriToast()); return; }
     const api = window.reminderApi;
     if (!api) return;
     void executeProbe(setToastProbe, () =>
@@ -430,11 +450,11 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
         body: 'Click to verify AppUserModelID focus handling.',
       }),
     );
-  }, []);
+  }, [isTauriShell]);
 
   const runtime = snapshot?.runtime ?? null;
   const singleInstance = snapshot?.singleInstance ?? null;
-  const displayedAppUserModelId = isTauriShell ? 'Not registered (Tauri preview)' : runtime?.appUserModelId ?? APP_USER_MODEL_ID;
+  const displayedAppUserModelId = isTauriShell ? 'com.vismed.reminder.tauri.preview' : runtime?.appUserModelId ?? APP_USER_MODEL_ID;
   const browserTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
   return (
@@ -641,10 +661,10 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
             <ProbeCard
               id="probe-sqlite-title"
               title="SQLite Write/Read Probe"
-              subtitle="Bundled node:sqlite WAL write, reopen read, schema check"
+              subtitle={isTauriShell ? "Isolated SQLite WAL write, readback, schema check" : "Bundled node:sqlite WAL write, reopen read, schema check"}
               buttonLabel="Run SQLite Write/Read Probe"
               apiAvailable={apiAvailable}
-              notPorted={isTauriShell}
+              notPorted={false}
               running={sqliteProbe.running}
               ok={sqliteProbe.result ? sqliteProbe.result.ok : null}
               errorText={sqliteProbe.callError ?? sqliteProbe.result?.error ?? null}
@@ -663,10 +683,10 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
             <ProbeCard
               id="probe-backup-title"
               title="Online Backup & Restore Probe"
-              subtitle="node:sqlite backup(), integrity_check, and row equivalence"
+              subtitle={isTauriShell ? "Online backup, isolated restore, integrity and row equivalence" : "node:sqlite backup(), integrity_check, and row equivalence"}
               buttonLabel="Run Online Backup & Restore Probe"
               apiAvailable={apiAvailable}
-              notPorted={isTauriShell}
+              notPorted={false}
               running={backupProbe.running}
               ok={backupProbe.result ? backupProbe.result.ok : null}
               errorText={backupProbe.callError ?? backupProbe.result?.error ?? null}
@@ -724,18 +744,26 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
             <ProbeCard
               id="probe-toast-title"
               title="Windows Test Toast Probe"
-              subtitle="Installed AppUserModelID notification & click focus check"
+              statusBadge={isTauriShell && !toastProbe.running && !toastProbe.callError && !toastProbe.result?.failedError && (toastProbe.result as TauriToastResult | null)?.accepted
+                ? <TauriToastStatus result={toastProbe.result as TauriToastResult} /> : undefined}
+              subtitle={isTauriShell ? "Windows API acceptance; banner visibility requires observation. Refresh after click." : "Installed AppUserModelID notification & click focus check"}
               buttonLabel="Send Windows Test Toast"
               apiAvailable={apiAvailable}
-              notPorted={isTauriShell}
+              notPorted={false}
               running={toastProbe.running}
               ok={toastProbe.result ? toastProbe.result.ok : null}
               errorText={toastProbe.callError ?? toastProbe.result?.failedError ?? null}
               onRun={handleRunToast}
               fields={[
                 { label: 'Supported', value: formatBool(toastProbe.result?.supported) },
-                { label: 'Shown', value: formatBool(toastProbe.result?.shown) },
+                { label: isTauriShell ? 'API Accepted' : 'Shown', value: formatBool(isTauriShell ? (toastProbe.result as TauriToastResult | null)?.accepted : toastProbe.result?.shown) },
                 { label: 'Clicked', value: formatBool(toastProbe.result?.clicked) },
+                ...(isTauriShell ? [
+                  { label: 'Focus Succeeded', value: formatBool((toastProbe.result as TauriToastResult | null)?.focusSucceeded) },
+                  { label: 'Preview Identity Registered', value: formatBool((toastProbe.result as TauriToastResult | null)?.identityRegistered) },
+                  { label: 'Windows Notification Setting', value: (toastProbe.result as TauriToastResult | null)?.notificationSetting ?? '—' },
+                  { label: 'Notification ID', value: (toastProbe.result as TauriToastResult | null)?.notificationId ?? '—' },
+                ] : []),
                 { label: 'AppUserModelID', value: toastProbe.result?.appUserModelId ?? displayedAppUserModelId },
                 { label: 'Timestamp', value: toastProbe.result?.timestamp ?? '—' },
               ]}

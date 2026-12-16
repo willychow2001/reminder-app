@@ -1,7 +1,7 @@
 {
   "identifier": "main-shell",
-  "description": "Only bundled main-window content may read shell metadata.",
+  "description": "Only bundled main-window content may read shell metadata and run fixed Phase 1 probes.",
   "local": true,
   "windows": ["main"],
-  "permissions": ["allow-shell-status"]
+  "permissions": ["allow-shell-status", "allow-phase1-probes"]
 }

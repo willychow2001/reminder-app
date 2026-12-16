@@ -2,3 +2,8 @@
 identifier = "allow-shell-status"
 description = "Read non-sensitive shell metadata; no filesystem or OS operations."
 commands.allow = ["get_shell_status"]
+
+[[permission]]
+identifier = "allow-phase1-probes"
+description = "Fixed isolated SQLite/backup diagnostics and bounded test toast; no arbitrary SQL or paths."
+commands.allow = ["run_sqlite_probe", "run_backup_probe", "send_test_toast", "get_toast_status"]
