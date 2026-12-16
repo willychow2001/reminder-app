@@ -186,6 +186,15 @@ fn remaining_budget(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
+fn apply_remaining_busy_timeout(
+    connection: &Connection,
+    deadline: Instant,
+) -> Result<(), TaskCommandError> {
+    connection
+        .busy_timeout(remaining_budget(deadline))
+        .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))
+}
+
 fn canonical_open_key(path: &Path) -> String {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -816,16 +825,17 @@ impl Database {
 
         let mut connection = Connection::open(path)
             .map_err(|e| TaskCommandError::database(format!("Failed to open database: {e}")))?;
-        connection
-            .busy_timeout(remaining_budget(deadline))
-            .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
-        // Defense-in-depth: prevent close-time WAL checkpointing if live re-validation rejects.
+        // Defense-in-depth: prevent close-time WAL checkpointing while live open steps run.
         connection
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
             .map_err(|e| {
                 TaskCommandError::database(format!("Failed to configure checkpoint guard: {e}"))
             })?;
 
+        // Refresh remaining deadline budget before every potentially blocking SQLite step so
+        // open-time lock waits (re-validation, schema init, commit, and WAL activation) never
+        // stack fresh 5-second timeouts.
+        apply_remaining_busy_timeout(&connection, deadline)?;
         let initialized = {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Deferred)
@@ -837,6 +847,7 @@ impl Database {
             validate_existing_schema_or_empty(&tx)?
         };
         if !initialized {
+            apply_remaining_busy_timeout(&connection, deadline)?;
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| {
@@ -856,26 +867,19 @@ impl Database {
                     TaskCommandError::schema(format!("Failed to record schema version: {e}"))
                 })?;
             }
+            apply_remaining_busy_timeout(&tx, deadline)?;
             tx.commit().map_err(|e| {
                 TaskCommandError::database(format!("Failed to commit schema transaction: {e}"))
             })?;
         }
-        // Database is now verified valid v1; restore normal close-time WAL checkpointing and
-        // standard 5-second CRUD busy timeout.
-        connection
-            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
-            .map_err(|e| {
-                TaskCommandError::database(format!("Failed to restore checkpoint behavior: {e}"))
-            })?;
-        connection
-            .busy_timeout(OPEN_COORDINATION_TIMEOUT)
-            .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
+        apply_remaining_busy_timeout(&connection, deadline)?;
         let current_journal_mode: String = connection
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .map_err(|e| {
                 TaskCommandError::database(format!("Failed to query journal mode: {e}"))
             })?;
         if !current_journal_mode.eq_ignore_ascii_case("wal") {
+            apply_remaining_busy_timeout(&connection, deadline)?;
             connection
                 .execute_batch("PRAGMA journal_mode=WAL;")
                 .map_err(|e| {
@@ -887,6 +891,16 @@ impl Database {
             .map_err(|e| {
                 TaskCommandError::database(format!("Failed to enable foreign keys: {e}"))
             })?;
+        // All open-time validation and configuration succeeded; only now restore normal close-time
+        // WAL checkpointing and the standard 5-second busy timeout for subsequent CRUD operations.
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
+            .map_err(|e| {
+                TaskCommandError::database(format!("Failed to restore checkpoint behavior: {e}"))
+            })?;
+        connection
+            .busy_timeout(OPEN_COORDINATION_TIMEOUT)
+            .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
         Ok(Self {
             connection,
             path: path.to_owned(),

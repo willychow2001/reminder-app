@@ -2026,4 +2026,69 @@ mod tests {
         // Once the external lock is released, opening must succeed immediately.
         assert!(Database::open_for_tasks(&path).is_ok());
     }
+
+    #[test]
+    fn bounds_delete_to_wal_activation_within_remaining_open_deadline() {
+        use std::{sync::Barrier, time::Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delete-to-wal-deadline.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(include_str!("schema-v1.sql")).unwrap();
+            conn.execute_batch(
+                "INSERT INTO schema_migrations VALUES (1, 'initial_phase1_schema', 'now');",
+            )
+            .unwrap();
+        }
+
+        // Active SHARED reader blocks switching from DELETE journal mode to WAL.
+        let reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT COUNT(*) FROM schema_migrations;")
+            .unwrap();
+
+        // Separate RESERVED writer consumes ~2.5s of the 5s open coordination budget first.
+        let barrier = Arc::new(Barrier::new(2));
+        let writer_barrier = Arc::clone(&barrier);
+        let writer_path = path.clone();
+        let writer = thread::spawn(move || {
+            let conn = Connection::open(&writer_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            writer_barrier.wait();
+            thread::sleep(Duration::from_millis(2500));
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+
+        barrier.wait();
+        let started = Instant::now();
+        let err = match Database::open_for_tasks(&path) {
+            Ok(_) => panic!("expected WAL activation under active reader to time out"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+
+        reader.execute_batch("ROLLBACK;").unwrap();
+        writer.join().unwrap();
+
+        assert_eq!(err.code, TaskErrorCode::DatabaseError);
+        assert!(
+            err.message.contains("WAL mode"),
+            "expected WAL mode activation error, got: {}",
+            err.message
+        );
+        assert!(
+            elapsed <= Duration::from_secs(6),
+            "DELETE-to-WAL activation exceeded unified 5s open deadline: {elapsed:?}"
+        );
+
+        let integrity: String = reader
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        drop(reader);
+
+        // Once readers release, opening switches cleanly to WAL.
+        assert!(Database::open_for_tasks(&path).is_ok());
+    }
 }
