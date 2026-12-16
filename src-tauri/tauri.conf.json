@@ -1,0 +1,29 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Reminder Tauri Preview",
+  "version": "0.1.0",
+  "identifier": "com.vismed.reminder.tauri.preview",
+  "build": {
+    "beforeDevCommand": "npm run build:tauri-renderer",
+    "beforeBuildCommand": "npm run build:tauri-renderer",
+    "frontendDist": "../dist/tauri-renderer"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [{
+      "label": "main",
+      "title": "Reminder — Tauri Phase 1 Preview",
+      "width": 1280,
+      "height": 900,
+      "minWidth": 760,
+      "minHeight": 600,
+      "devtools": false,
+      "dragDropEnabled": false
+    }],
+    "security": {
+      "capabilities": ["main-shell"],
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": { "active": false, "icon": ["../resources/icon.ico", "../resources/icon.png"] }
+}

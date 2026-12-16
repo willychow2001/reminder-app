@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-shell-status"
+description = "Read non-sensitive shell metadata; no filesystem or OS operations."
+commands.allow = ["get_shell_status"]

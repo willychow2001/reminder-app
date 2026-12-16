@@ -1,0 +1,22 @@
+appId: com.vismed.reminder
+productName: Reminder
+directories:
+  output: release
+  buildResources: resources
+files:
+  - dist/main/**/*
+  - dist/preload/**/*
+  - dist/renderer/**/*
+  - package.json
+asar: true
+win:
+  target:
+    - nsis
+  icon: resources/icon.ico
+nsis:
+  oneClick: true
+  perMachine: false
+  createStartMenuShortcut: true
+  createDesktopShortcut: false
+  shortcutName: Reminder
+  deleteAppDataOnUninstall: false

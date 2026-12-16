@@ -1,0 +1,7 @@
+{
+  "identifier": "main-shell",
+  "description": "Only bundled main-window content may read shell metadata.",
+  "local": true,
+  "windows": ["main"],
+  "permissions": ["allow-shell-status"]
+}

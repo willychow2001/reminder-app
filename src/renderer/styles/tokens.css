@@ -1,0 +1,232 @@
+:root {
+  color-scheme: light dark;
+
+  /* Raw light palette tokens (WCAG AA verified) */
+  --canvas-light: #FAFAF8;
+  --row-light: #FFFFFF;
+  --border-subtle-light: #D6D9DF;
+  --border-strong-light: #6B7280;
+  --text-primary-light: #111827;
+  --text-secondary-light: #4B5563;
+  --text-muted-light: #525B67;
+  --accent-text-light: #0F5C56;
+  --accent-strong-light: #072C2C;
+  --emergency-text-light: #B91C1C;
+  --high-text-light: #9A3412;
+  --done-text-light: #156B33;
+  --focus-ring-light: #0F766E;
+  --primary-btn-bg-light: #0F5C56;
+  --primary-btn-text-light: #FFFFFF;
+  --emergency-bar-light: #DC2626;
+  --high-bar-light: #D97706;
+  --done-bar-light: #16A34A;
+  --accent-bar-light: #0D9488;
+  --emergency-tint-light: #FEF2F2;
+  --high-tint-light: #FFF7ED;
+  --done-tint-light: #F0FDF4;
+  --accent-tint-light: #F0FDFA;
+
+  /* Raw dark palette tokens (WCAG AA verified) */
+  --canvas-dark: #121519;
+  --row-dark: #191E24;
+  --border-subtle-dark: #2C3440;
+  --border-strong-dark: #6E7A8A;
+  --text-primary-dark: #F3F4F6;
+  --text-secondary-dark: #B4BDC9;
+  --text-muted-dark: #9AA5B4;
+  --accent-text-dark: #2DD4BF;
+  --accent-strong-dark: #5EEAD4;
+  --emergency-text-dark: #F87171;
+  --high-text-dark: #FBBF24;
+  --done-text-dark: #4ADE80;
+  --focus-ring-dark: #2DD4BF;
+  --primary-btn-bg-dark: #2DD4BF;
+  --primary-btn-text-dark: #061D1C;
+  --emergency-bar-dark: #EF4444;
+  --high-bar-dark: #F59E0B;
+  --done-bar-dark: #22C55E;
+  --accent-bar-dark: #14B8A6;
+  --emergency-tint-dark: #331619;
+  --high-tint-dark: #332410;
+  --done-tint-dark: #122B1D;
+  --accent-tint-dark: #112A2B;
+
+  /* Default semantic tokens (light fallback) */
+  --canvas: var(--canvas-light);
+  --row: var(--row-light);
+  --border-subtle: var(--border-subtle-light);
+  --border-strong: var(--border-strong-light);
+  --text-primary: var(--text-primary-light);
+  --text-secondary: var(--text-secondary-light);
+  --text-muted: var(--text-muted-light);
+  --accent-text: var(--accent-text-light);
+  --accent-strong: var(--accent-strong-light);
+  --emergency-text: var(--emergency-text-light);
+  --high-text: var(--high-text-light);
+  --done-text: var(--done-text-light);
+  --focus-ring: var(--focus-ring-light);
+  --primary-btn-bg: var(--primary-btn-bg-light);
+  --primary-btn-text: var(--primary-btn-text-light);
+  --emergency-bar: var(--emergency-bar-light);
+  --high-bar: var(--high-bar-light);
+  --done-bar: var(--done-bar-light);
+  --accent-bar: var(--accent-bar-light);
+  --emergency-tint: var(--emergency-tint-light);
+  --high-tint: var(--high-tint-light);
+  --done-tint: var(--done-tint-light);
+  --accent-tint: var(--accent-tint-light);
+
+  accent-color: var(--accent-text);
+  scrollbar-color: var(--border-strong) var(--canvas);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: var(--canvas-dark);
+    --row: var(--row-dark);
+    --border-subtle: var(--border-subtle-dark);
+    --border-strong: var(--border-strong-dark);
+    --text-primary: var(--text-primary-dark);
+    --text-secondary: var(--text-secondary-dark);
+    --text-muted: var(--text-muted-dark);
+    --accent-text: var(--accent-text-dark);
+    --accent-strong: var(--accent-strong-dark);
+    --emergency-text: var(--emergency-text-dark);
+    --high-text: var(--high-text-dark);
+    --done-text: var(--done-text-dark);
+    --focus-ring: var(--focus-ring-dark);
+    --primary-btn-bg: var(--primary-btn-bg-dark);
+    --primary-btn-text: var(--primary-btn-text-dark);
+    --emergency-bar: var(--emergency-bar-dark);
+    --high-bar: var(--high-bar-dark);
+    --done-bar: var(--done-bar-dark);
+    --accent-bar: var(--accent-bar-dark);
+    --emergency-tint: var(--emergency-tint-dark);
+    --high-tint: var(--high-tint-dark);
+    --done-tint: var(--done-tint-dark);
+    --accent-tint: var(--accent-tint-dark);
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --canvas: light-dark(var(--canvas-light), var(--canvas-dark));
+    --row: light-dark(var(--row-light), var(--row-dark));
+    --border-subtle: light-dark(var(--border-subtle-light), var(--border-subtle-dark));
+    --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+    --text-primary: light-dark(var(--text-primary-light), var(--text-primary-dark));
+    --text-secondary: light-dark(var(--text-secondary-light), var(--text-secondary-dark));
+    --text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
+    --accent-text: light-dark(var(--accent-text-light), var(--accent-text-dark));
+    --accent-strong: light-dark(var(--accent-strong-light), var(--accent-strong-dark));
+    --emergency-text: light-dark(var(--emergency-text-light), var(--emergency-text-dark));
+    --high-text: light-dark(var(--high-text-light), var(--high-text-dark));
+    --done-text: light-dark(var(--done-text-light), var(--done-text-dark));
+    --focus-ring: light-dark(var(--focus-ring-light), var(--focus-ring-dark));
+    --primary-btn-bg: light-dark(var(--primary-btn-bg-light), var(--primary-btn-bg-dark));
+    --primary-btn-text: light-dark(var(--primary-btn-text-light), var(--primary-btn-text-dark));
+    --emergency-bar: light-dark(var(--emergency-bar-light), var(--emergency-bar-dark));
+    --high-bar: light-dark(var(--high-bar-light), var(--high-bar-dark));
+    --done-bar: light-dark(var(--done-bar-light), var(--done-bar-dark));
+    --accent-bar: light-dark(var(--accent-bar-light), var(--accent-bar-dark));
+    --emergency-tint: light-dark(var(--emergency-tint-light), var(--emergency-tint-dark));
+    --high-tint: light-dark(var(--high-tint-light), var(--high-tint-dark));
+    --done-tint: light-dark(var(--done-tint-light), var(--done-tint-dark));
+    --accent-tint: light-dark(var(--accent-tint-light), var(--accent-tint-dark));
+  }
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --canvas: var(--canvas-light);
+  --row: var(--row-light);
+  --border-subtle: var(--border-subtle-light);
+  --border-strong: var(--border-strong-light);
+  --text-primary: var(--text-primary-light);
+  --text-secondary: var(--text-secondary-light);
+  --text-muted: var(--text-muted-light);
+  --accent-text: var(--accent-text-light);
+  --accent-strong: var(--accent-strong-light);
+  --emergency-text: var(--emergency-text-light);
+  --high-text: var(--high-text-light);
+  --done-text: var(--done-text-light);
+  --focus-ring: var(--focus-ring-light);
+  --primary-btn-bg: var(--primary-btn-bg-light);
+  --primary-btn-text: var(--primary-btn-text-light);
+  --emergency-bar: var(--emergency-bar-light);
+  --high-bar: var(--high-bar-light);
+  --done-bar: var(--done-bar-light);
+  --accent-bar: var(--accent-bar-light);
+  --emergency-tint: var(--emergency-tint-light);
+  --high-tint: var(--high-tint-light);
+  --done-tint: var(--done-tint-light);
+  --accent-tint: var(--accent-tint-light);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --canvas: var(--canvas-dark);
+  --row: var(--row-dark);
+  --border-subtle: var(--border-subtle-dark);
+  --border-strong: var(--border-strong-dark);
+  --text-primary: var(--text-primary-dark);
+  --text-secondary: var(--text-secondary-dark);
+  --text-muted: var(--text-muted-dark);
+  --accent-text: var(--accent-text-dark);
+  --accent-strong: var(--accent-strong-dark);
+  --emergency-text: var(--emergency-text-dark);
+  --high-text: var(--high-text-dark);
+  --done-text: var(--done-text-dark);
+  --focus-ring: var(--focus-ring-dark);
+  --primary-btn-bg: var(--primary-btn-bg-dark);
+  --primary-btn-text: var(--primary-btn-text-dark);
+  --emergency-bar: var(--emergency-bar-dark);
+  --high-bar: var(--high-bar-dark);
+  --done-bar: var(--done-bar-dark);
+  --accent-bar: var(--accent-bar-dark);
+  --emergency-tint: var(--emergency-tint-dark);
+  --high-tint: var(--high-tint-dark);
+  --done-tint: var(--done-tint-dark);
+  --accent-tint: var(--accent-tint-dark);
+}
+
+:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  :root,
+  :root[data-theme='light'],
+  :root[data-theme='dark'] {
+    --canvas: Canvas;
+    --row: Canvas;
+    --border-subtle: GrayText;
+    --border-strong: CanvasText;
+    --text-primary: CanvasText;
+    --text-secondary: CanvasText;
+    --text-muted: GrayText;
+    --accent-text: Highlight;
+    --accent-strong: CanvasText;
+    --emergency-text: CanvasText;
+    --high-text: CanvasText;
+    --done-text: CanvasText;
+    --focus-ring: Highlight;
+    --primary-btn-bg: Highlight;
+    --primary-btn-text: ButtonText;
+    --emergency-bar: Highlight;
+    --high-bar: CanvasText;
+    --done-bar: Highlight;
+    --accent-bar: Highlight;
+    --emergency-tint: Canvas;
+    --high-tint: Canvas;
+    --done-tint: Canvas;
+    --accent-tint: Canvas;
+    accent-color: Highlight;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+}
