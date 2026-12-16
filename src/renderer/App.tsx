@@ -359,7 +359,7 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
         const next = await readTauriToast();
         if (next) setToastProbe((prev) => {
           const current = prev.result as TauriToastResult | null;
-          return current?.notificationId === next.notificationId ? { ...prev, result: next } : prev;
+          return !current || current.notificationId === next.notificationId ? { ...prev, result: next } : prev;
         });
         setSnapshotError(null);
       } catch (err) { setSnapshotError(formatError(err)); }
@@ -757,9 +757,10 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
               fields={[
                 { label: 'Supported', value: formatBool(toastProbe.result?.supported) },
                 { label: isTauriShell ? 'API Accepted' : 'Shown', value: formatBool(isTauriShell ? (toastProbe.result as TauriToastResult | null)?.accepted : toastProbe.result?.shown) },
-                { label: 'Clicked', value: formatBool(toastProbe.result?.clicked) },
+                { label: isTauriShell ? 'Activation Received' : 'Clicked', value: formatBool(isTauriShell ? Boolean((toastProbe.result as TauriToastResult | null)?.activationSource) : toastProbe.result?.clicked) },
                 ...(isTauriShell ? [
-                  { label: 'Focus Succeeded', value: formatBool((toastProbe.result as TauriToastResult | null)?.focusSucceeded) },
+                  { label: 'Focus APIs Succeeded', value: formatBool((toastProbe.result as TauriToastResult | null)?.focusSucceeded) },
+                  { label: 'Cold Start', value: formatBool((toastProbe.result as TauriToastResult | null)?.coldStart) },
                   { label: 'Preview Identity Registered', value: formatBool((toastProbe.result as TauriToastResult | null)?.identityRegistered) },
                   { label: 'Windows Notification Setting', value: (toastProbe.result as TauriToastResult | null)?.notificationSetting ?? '—' },
                   { label: 'Notification ID', value: (toastProbe.result as TauriToastResult | null)?.notificationId ?? '—' },

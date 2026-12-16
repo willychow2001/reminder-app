@@ -1,5 +1,7 @@
 # Tauri SQLite and Windows notification probes
 
+The installed-preview activation work supersedes the unpackaged notification path and the cold-start gap below. See [installed notification validation](tauri-installed-notifications.md) for current build instructions, observed results and limitations. The following remains the historical running-process verification record.
+
 Checked on Windows x64, 2026-12-16. This extends the Phase 1 feasibility shell; it does not implement the Phase 2 reminder product.
 
 ## Data and permissions

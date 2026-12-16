@@ -103,9 +103,17 @@ fn get_shell_status<R: tauri::Runtime>(
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            notifier::activate(app, &args, false);
+        }))
         .manage(NativeState {
             database: Mutex::new(None),
             history: Arc::new(Mutex::new(notifier::ToastHistory::default())),
+        })
+        .setup(|app| {
+            notifier::load_history(app.handle())?;
+            notifier::activate(app.handle(), &std::env::args().collect::<Vec<_>>(), true);
+            Ok(())
         })
         // Narrow diagnostics only: no renderer SQL, paths, shell, or plugin access.
         .invoke_handler(tauri::generate_handler![

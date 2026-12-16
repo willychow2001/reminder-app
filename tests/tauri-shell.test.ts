@@ -50,7 +50,9 @@ describe('Tauri shell boundary', () => {
     expect(config.build.frontendDist).toBe('../dist/tauri-renderer');
     expect(config.build.devUrl).toBeUndefined();
     expect(config.identifier).not.toBe('com.vismed.reminder');
-    expect(config.bundle.active).toBe(false);
+    expect(config.bundle.active).toBe(true);
+    expect(config.bundle.targets).toEqual(['nsis']);
+    expect(config.bundle.windows.nsis.installMode).toBe('currentUser');
     expect(read('electron-builder.yml')).not.toContain('  - dist/**/*');
     expect(config.app.security.csp).toContain('connect-src ipc: http://ipc.localhost;');
     expect(config.app.security.csp).toContain("frame-src 'none'");

@@ -16,10 +16,10 @@ rusqlite = { version = "=0.38.0", features = ["bundled", "backup"] }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tempfile = "3"
+tauri-plugin-single-instance = "=2.5.5"
 
 [target.'cfg(windows)'.dependencies]
-tauri-winrt-notification = "=0.8.1"
-windows = { version = "=0.62.2", features = ["UI_Notifications", "Win32_System_Registry"] }
+windows = { version = "=0.62.2", features = ["UI_Notifications", "Data_Xml_Dom", "Win32_System_Registry"] }
 
 [dev-dependencies]
 tauri = { version = "=2.13.1", features = ["test"] }

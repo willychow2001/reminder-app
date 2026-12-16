@@ -10,6 +10,13 @@ const accepted: TauriToastResult = {
   failedError: null, appUserModelId: 'com.vismed.reminder.tauri.preview', notificationId: 'test', timestamp: 'test',
 };
 describe('Tauri toast evidence', () => {
+  it('does not treat a routable protocol activation as independent display proof', () => {
+    const html = renderToStaticMarkup(createElement(TauriToastStatus, {
+      result: { ...accepted, activationSource: 'protocol', coldStart: true, clicked: true, shown: true },
+    }));
+    expect(html).toContain('ACTIVATION RECEIVED / DISPLAY UNVERIFIED');
+    expect(html).not.toContain('DISPLAY VERIFIED BY CLICK');
+  });
   it('never labels accepted without interaction as display success', () => {
     const html = renderToStaticMarkup(createElement(TauriToastStatus, { result: accepted }));
     expect(html).toContain('API ACCEPTED / DISPLAY UNVERIFIED');

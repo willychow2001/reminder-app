@@ -18,6 +18,7 @@
     "build:tauri-renderer": "vite build --config vite.tauri.config.ts",
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build --no-bundle -- --locked",
+    "tauri:bundle": "tauri build --bundles nsis -- --locked",
     "tauri:check": "cargo check --manifest-path src-tauri/Cargo.toml --locked",
     "tauri:test": "cargo test --manifest-path src-tauri/Cargo.toml --locked"
   },

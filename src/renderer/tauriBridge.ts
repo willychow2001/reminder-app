@@ -42,6 +42,8 @@ export interface TauriToastResult extends ToastProbeResult {
   focusSucceeded: boolean;
   identityRegistered: boolean;
   notificationSetting: string | null;
+  activationSource?: 'protocol';
+  coldStart?: boolean;
 }
 export const sendTauriToast = (request: ToastProbeRequest = {}) =>
   nativeProbe<TauriToastResult>('send_test_toast', { request: validateToastRequest(request) });

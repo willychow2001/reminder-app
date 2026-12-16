@@ -38,16 +38,17 @@ npm run tauri:check
 npm run tauri:test
 npm run tauri:dev
 npm run tauri:build
+npm run tauri:bundle
 ```
 
-`Cargo.lock` is committed and checks/builds use `--locked`. The production build creates a native EXE without creating an installer. Both native dev and production workflows use locally built assets rather than a frontend dev server. `npm run build:tauri-renderer` separately builds the Tauri renderer into `dist/tauri-renderer`.
+`Cargo.lock` is committed and checks/builds use `--locked`. `tauri:build` creates a native EXE; `tauri:bundle` also creates a current-user NSIS preview installer. WebView2 must already be installed. Both workflows use locally built assets rather than a frontend dev server. `npm run build:tauri-renderer` separately builds the Tauri renderer into `dist/tauri-renderer`.
 
 The Tauri preview uses identifier `com.vismed.reminder.tauri.preview`, distinct from Electron's `com.vismed.reminder`. Electron packaging explicitly includes only its own renderer/main/preload output, even after a Tauri build.
 
-Before sending a preview notification, inspect its user-level identity with `powershell.exe -NoProfile -File scripts/preview-toast-identity.ps1 -Action Status`. Explicitly register it with `-Action Register` when desired; `-WhatIf` previews the change. This creates only the preview's HKCU AppUserModelId registration, using the icon in this checkout, and does not install the application. Undo the owned registration with `-Action Unregister`. See [native probe validation](docs/tauri-native-probes.md) for boundaries and remaining manual checks.
+For notifications, install and launch the NSIS preview. It registers only the preview's HKCU notification identity and `reminder-tauri-preview` URI scheme; Electron's identity, shortcuts and data remain separate. Existing foreign registrations are refused. Sending also checks that the URI handler points to the running EXE. The earlier `scripts/preview-toast-identity.ps1` helper only registers an unpackaged identity and cannot provide cold activation; it deliberately refuses to overwrite or remove an installer-owned icon path. Use the preview uninstaller to remove the installed registration. See [installed notification validation](docs/tauri-installed-notifications.md).
 
 ## Validation scope
 
 JavaScript tests cover scheduling, SQLite behavior, tokens, Electron IPC/notification contracts, and the Tauri adapter/UI boundary. Rust tests cover disk persistence, online WAL backup and scratch restore, schema/corruption rejection, overlapping notification callbacks and compiled native IPC permissions. Another window, external origin, ungranted core commands, arbitrary SQL and malformed toast requests are denied.
 
-Windows toast API acceptance is reported separately from observed banner display. Click callbacks attempt to unminimize, show and focus the running main window; use Refresh Snapshot after a click to inspect the latest result. Callbacks update their own notification IDs, so an older click cannot replace the latest toast status. Background app activation after exit and installed AUMID/shortcut behavior require separate verification; the preview build has no installer. No release, updater or production deployment is configured for the Tauri shell.
+Windows API acceptance, protocol activation, observed banner display and actual foreground focus are separate evidence. Both the toast body and **Open Reminder** action route through the installed URI handler; the single-instance plugin forwards activation to a running preview, or Windows starts it after exit. Use **Refresh Snapshot** to load the saved result, including after cold start. Only exact preview URIs containing known, accepted UUID v4 requests are handled. A local app can invoke the same URI, so activation never by itself marks a banner or click as verified. At most 64 diagnostic records are saved atomically beneath the preview's isolated app-data directory, without toast title/body or reminder contents. No release, updater or production deployment is configured for the Tauri shell.
