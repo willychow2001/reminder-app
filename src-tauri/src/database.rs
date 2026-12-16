@@ -14,7 +14,7 @@ use std::{
     fs::{File, TryLockError},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -120,12 +120,71 @@ pub struct Database {
 }
 
 enum RawValidateError {
-    ReadOnlyRecovery,
+    Transient(String),
     Command(TaskCommandError),
 }
 
-const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
+const OPEN_COORDINATION_TIMEOUT: Duration = Duration::from_secs(5);
 const PREFLIGHT_RETRY_DELAY: Duration = Duration::from_millis(10);
+/// Brief grace window on Windows NTFS for `STATUS_DELETE_PENDING` (mapped to `os error 5` /
+/// `PermissionDenied`) while SQLite unlinks a closing `-shm`/`-wal`/`-journal` sidecar.
+/// Persistent `PermissionDenied` beyond this grace fails fast with the underlying permission cause.
+const SIDECAR_DELETE_PENDING_GRACE: Duration = Duration::from_millis(150);
+
+struct OpenGate {
+    locked: Mutex<bool>,
+    ready: Condvar,
+}
+
+struct OpenGateGuard {
+    gate: Arc<OpenGate>,
+}
+
+impl Drop for OpenGateGuard {
+    fn drop(&mut self) {
+        let mut locked = self.gate.locked.lock().unwrap_or_else(|e| e.into_inner());
+        *locked = false;
+        self.gate.ready.notify_one();
+    }
+}
+
+impl OpenGate {
+    fn new() -> Self {
+        Self {
+            locked: Mutex::new(false),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn lock_until(self: &Arc<Self>, deadline: Instant) -> Result<OpenGateGuard, TaskCommandError> {
+        let mut locked = self.locked.lock().unwrap_or_else(|e| e.into_inner());
+        while *locked {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(TaskCommandError::database(
+                    "Database remained locked while waiting for a concurrent open to finish; please retry",
+                ));
+            };
+            let (guard, wait_result) = self
+                .ready
+                .wait_timeout(locked, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            locked = guard;
+            if wait_result.timed_out() && *locked {
+                return Err(TaskCommandError::database(
+                    "Database remained locked while waiting for a concurrent open to finish; please retry",
+                ));
+            }
+        }
+        *locked = true;
+        Ok(OpenGateGuard {
+            gate: Arc::clone(self),
+        })
+    }
+}
+
+fn remaining_budget(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
 
 fn canonical_open_key(path: &Path) -> String {
     let abs = if path.is_absolute() {
@@ -152,18 +211,22 @@ fn canonical_open_key(path: &Path) -> String {
     }
 }
 
-fn open_gate_for(path: &Path) -> Arc<Mutex<()>> {
-    static GATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+fn open_gate_for(path: &Path) -> Arc<OpenGate> {
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<OpenGate>>>> = OnceLock::new();
     let table = GATES.get_or_init(|| Mutex::new(HashMap::new()));
     let key = canonical_open_key(path);
     let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() > 64 {
         guard.retain(|_, gate| Arc::strong_count(gate) > 1);
     }
-    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    Arc::clone(
+        guard
+            .entry(key)
+            .or_insert_with(|| Arc::new(OpenGate::new())),
+    )
 }
 
-fn is_readonly_recovery_error(error: &rusqlite::Error) -> bool {
+fn is_transient_sqlite_error(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(ffi, _)
@@ -178,13 +241,8 @@ fn is_lock_contention_io(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::WouldBlock || matches!(error.raw_os_error(), Some(32 | 33))
 }
 
-/// On Windows NTFS, opening a sidecar (`-shm`, `-wal`, `-journal`) while SQLite is unlinking it
-/// during connection close or checkpoint produces `ERROR_ACCESS_DENIED` (os error 5,
-/// `STATUS_DELETE_PENDING`) or sharing/lock violation (os error 32/33).
-fn is_transient_sidecar_io(error: &std::io::Error) -> bool {
-    is_lock_contention_io(error)
-        || error.kind() == std::io::ErrorKind::PermissionDenied
-        || error.raw_os_error() == Some(5)
+fn is_permission_denied_io(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(5)
 }
 
 fn validate_existing_schema_or_empty_raw(
@@ -197,8 +255,8 @@ fn validate_existing_schema_or_empty_raw(
             |r| r.get(0),
         )
         .map_err(|e| {
-            if is_readonly_recovery_error(&e) {
-                RawValidateError::ReadOnlyRecovery
+            if is_transient_sqlite_error(&e) {
+                RawValidateError::Transient(e.to_string())
             } else {
                 RawValidateError::Command(TaskCommandError::database(format!(
                     "Database unreadable or corrupt: {e}"
@@ -216,8 +274,8 @@ fn validate_existing_schema_or_empty_raw(
                 |r| r.get(0),
             )
             .map_err(|e| {
-                if is_readonly_recovery_error(&e) {
-                    RawValidateError::ReadOnlyRecovery
+                if is_transient_sqlite_error(&e) {
+                    RawValidateError::Transient(e.to_string())
                 } else {
                     RawValidateError::Command(TaskCommandError::database(format!(
                         "Database inspection failed: {e}"
@@ -236,23 +294,26 @@ fn validate_existing_schema_or_empty_raw(
 fn validate_existing_schema_or_empty(connection: &Connection) -> Result<bool, TaskCommandError> {
     match validate_existing_schema_or_empty_raw(connection) {
         Ok(initialized) => Ok(initialized),
-        Err(RawValidateError::ReadOnlyRecovery) => Err(TaskCommandError::database(
-            "Database requires recovery and cannot be read in read-only mode",
-        )),
+        Err(RawValidateError::Transient(detail)) => Err(TaskCommandError::database(format!(
+            "Database remained unavailable during schema verification: {detail}"
+        ))),
         Err(RawValidateError::Command(err)) => Err(err),
     }
 }
 
 enum ReadOnlySnapshotOutcome {
     Validated,
-    NeedsQuiescentRecovery,
+    NeedsRetry(String),
 }
 
-fn validate_readonly_snapshot(path: &Path) -> Result<ReadOnlySnapshotOutcome, TaskCommandError> {
+fn validate_readonly_snapshot(
+    path: &Path,
+    deadline: Instant,
+) -> Result<ReadOnlySnapshotOutcome, TaskCommandError> {
     let mut ro = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
         Ok(conn) => conn,
-        Err(e) if is_readonly_recovery_error(&e) => {
-            return Ok(ReadOnlySnapshotOutcome::NeedsQuiescentRecovery);
+        Err(e) if is_transient_sqlite_error(&e) => {
+            return Ok(ReadOnlySnapshotOutcome::NeedsRetry(e.to_string()));
         }
         Err(e) => {
             return Err(TaskCommandError::database(format!(
@@ -260,12 +321,12 @@ fn validate_readonly_snapshot(path: &Path) -> Result<ReadOnlySnapshotOutcome, Ta
             )));
         }
     };
-    ro.busy_timeout(Duration::from_secs(5))
+    ro.busy_timeout(remaining_budget(deadline))
         .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
     let tx = match ro.transaction_with_behavior(TransactionBehavior::Deferred) {
         Ok(tx) => tx,
-        Err(e) if is_readonly_recovery_error(&e) => {
-            return Ok(ReadOnlySnapshotOutcome::NeedsQuiescentRecovery);
+        Err(e) if is_transient_sqlite_error(&e) => {
+            return Ok(ReadOnlySnapshotOutcome::NeedsRetry(e.to_string()));
         }
         Err(e) => {
             return Err(TaskCommandError::database(format!(
@@ -275,45 +336,49 @@ fn validate_readonly_snapshot(path: &Path) -> Result<ReadOnlySnapshotOutcome, Ta
     };
     match validate_existing_schema_or_empty_raw(&tx) {
         Ok(_) => Ok(ReadOnlySnapshotOutcome::Validated),
-        Err(RawValidateError::ReadOnlyRecovery) => {
-            Ok(ReadOnlySnapshotOutcome::NeedsQuiescentRecovery)
-        }
+        Err(RawValidateError::Transient(detail)) => Ok(ReadOnlySnapshotOutcome::NeedsRetry(detail)),
         Err(RawValidateError::Command(err)) => Err(err),
     }
 }
 
 enum SharedLockResult {
     Locked(File),
-    Busy,
+    Busy(String),
+    SidecarPermissionDenied(String),
     Missing,
 }
 
 fn try_lock_shared_readonly(
     path: &Path,
+    label: &str,
     is_sidecar: bool,
 ) -> Result<SharedLockResult, TaskCommandError> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SharedLockResult::Missing),
-        Err(e) if is_lock_contention_io(&e) || (is_sidecar && is_transient_sidecar_io(&e)) => {
-            return Ok(SharedLockResult::Busy);
+        Err(e) if is_lock_contention_io(&e) => {
+            return Ok(SharedLockResult::Busy(format!("{label} locked: {e}")));
+        }
+        Err(e) if is_sidecar && is_permission_denied_io(&e) => {
+            return Ok(SharedLockResult::SidecarPermissionDenied(e.to_string()));
         }
         Err(e) => {
             return Err(TaskCommandError::database(format!(
-                "Failed to open file for inspection: {e}"
+                "Failed to open {label} for inspection: {e}"
             )));
         }
     };
     match file.try_lock_shared() {
         Ok(()) => Ok(SharedLockResult::Locked(file)),
-        Err(TryLockError::WouldBlock) => Ok(SharedLockResult::Busy),
-        Err(TryLockError::Error(e))
-            if is_lock_contention_io(&e) || (is_sidecar && is_transient_sidecar_io(&e)) =>
-        {
-            Ok(SharedLockResult::Busy)
+        Err(TryLockError::WouldBlock) => Ok(SharedLockResult::Busy(format!("{label} is locked"))),
+        Err(TryLockError::Error(e)) if is_lock_contention_io(&e) => {
+            Ok(SharedLockResult::Busy(format!("{label} locked: {e}")))
+        }
+        Err(TryLockError::Error(e)) if is_sidecar && is_permission_denied_io(&e) => {
+            Ok(SharedLockResult::SidecarPermissionDenied(e.to_string()))
         }
         Err(TryLockError::Error(e)) => Err(TaskCommandError::database(format!(
-            "Failed to coordinate shared inspection lock: {e}"
+            "Failed to coordinate shared inspection lock on {label}: {e}"
         ))),
     }
 }
@@ -323,8 +388,11 @@ enum ShmProbe {
     Quiescent(File),
     /// A live SQLite WAL connection (reader, writer, or checkpoint) holds `-shm`.
     LiveBusy,
-    /// `-shm` is in transient Windows `STATUS_DELETE_PENDING` / sharing transition; wait briefly.
-    TransientTransition,
+    /// `-shm` returned OS lock/sharing violation (e.g. Windows error 32/33).
+    Contention(String),
+    /// `-shm` returned PermissionDenied (os error 5): may be transient Windows
+    /// `STATUS_DELETE_PENDING` during unlink or a permanent ACL denial.
+    PermissionDenied(String),
     /// `-shm` does not exist.
     Missing,
 }
@@ -333,7 +401,10 @@ fn probe_shm_state(shm_path: &Path) -> Result<ShmProbe, TaskCommandError> {
     let file = match File::open(shm_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ShmProbe::Missing),
-        Err(e) if is_transient_sidecar_io(&e) => return Ok(ShmProbe::TransientTransition),
+        Err(e) if is_lock_contention_io(&e) => return Ok(ShmProbe::Contention(e.to_string())),
+        Err(e) if is_permission_denied_io(&e) => {
+            return Ok(ShmProbe::PermissionDenied(e.to_string()));
+        }
         Err(e) => {
             return Err(TaskCommandError::database(format!(
                 "Failed to open SHM file for inspection: {e}"
@@ -343,8 +414,11 @@ fn probe_shm_state(shm_path: &Path) -> Result<ShmProbe, TaskCommandError> {
     match file.try_lock() {
         Ok(()) => Ok(ShmProbe::Quiescent(file)),
         Err(TryLockError::WouldBlock) => Ok(ShmProbe::LiveBusy),
-        Err(TryLockError::Error(e)) if is_transient_sidecar_io(&e) => {
-            Ok(ShmProbe::TransientTransition)
+        Err(TryLockError::Error(e)) if is_lock_contention_io(&e) => {
+            Ok(ShmProbe::Contention(e.to_string()))
+        }
+        Err(TryLockError::Error(e)) if is_permission_denied_io(&e) => {
+            Ok(ShmProbe::PermissionDenied(e.to_string()))
         }
         Err(TryLockError::Error(e)) => Err(TaskCommandError::database(format!(
             "Failed to coordinate SHM inspection lock: {e}"
@@ -388,7 +462,11 @@ fn verify_sqlite_header(db_file: &mut File, has_sidecars: bool) -> Result<bool, 
 
 enum PreflightStep {
     Done,
-    RetryContention,
+    RetryContention(String),
+    RetrySidecarPermission {
+        sidecar: &'static str,
+        detail: String,
+    },
 }
 
 fn run_preflight_step(
@@ -396,6 +474,7 @@ fn run_preflight_step(
     wal_path: &Path,
     shm_path: &Path,
     journal_path: &Path,
+    deadline: Instant,
 ) -> Result<PreflightStep, TaskCommandError> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -403,7 +482,9 @@ fn run_preflight_step(
             if wal_path.exists() || journal_path.exists() {
                 if path.exists() {
                     // Another concurrent opener just created the main file and sidecar.
-                    return Ok(PreflightStep::RetryContention);
+                    return Ok(PreflightStep::RetryContention(
+                        "main database file appeared concurrently with sidecar".into(),
+                    ));
                 }
                 return Err(TaskCommandError::database(
                     "Orphaned WAL or journal sidecar exists without main database file",
@@ -430,12 +511,22 @@ fn run_preflight_step(
         match probe_shm_state(shm_path)? {
             ShmProbe::Quiescent(f) => Some(f),
             ShmProbe::Missing => None,
-            ShmProbe::TransientTransition => return Ok(PreflightStep::RetryContention),
+            ShmProbe::Contention(detail) => {
+                return Ok(PreflightStep::RetryContention(format!(
+                    "SHM sidecar busy: {detail}"
+                )));
+            }
+            ShmProbe::PermissionDenied(detail) => {
+                return Ok(PreflightStep::RetrySidecarPermission {
+                    sidecar: "-shm",
+                    detail,
+                });
+            }
             ShmProbe::LiveBusy => {
-                return match validate_readonly_snapshot(path)? {
+                return match validate_readonly_snapshot(path, deadline)? {
                     ReadOnlySnapshotOutcome::Validated => Ok(PreflightStep::Done),
-                    ReadOnlySnapshotOutcome::NeedsQuiescentRecovery => {
-                        Ok(PreflightStep::RetryContention)
+                    ReadOnlySnapshotOutcome::NeedsRetry(detail) => {
+                        Ok(PreflightStep::RetryContention(detail))
                     }
                 };
             }
@@ -447,10 +538,18 @@ fn run_preflight_step(
     // No live WAL connection owns `-shm` (either we hold its exclusive lock or `-shm` is absent).
     // Acquire a shared read lock on the main DB so concurrent readers/header checks never block
     // each other with Windows error 33 while exclusive DELETE-mode writers are still detected.
-    let mut db_file = match try_lock_shared_readonly(path, false)? {
+    let mut db_file = match try_lock_shared_readonly(path, "database", false)? {
         SharedLockResult::Locked(f) => f,
-        SharedLockResult::Busy | SharedLockResult::Missing => {
-            return Ok(PreflightStep::RetryContention);
+        SharedLockResult::Busy(detail) => return Ok(PreflightStep::RetryContention(detail)),
+        SharedLockResult::Missing => {
+            return Ok(PreflightStep::RetryContention(
+                "main database file disappeared transiently".into(),
+            ));
+        }
+        SharedLockResult::SidecarPermissionDenied(detail) => {
+            return Err(TaskCommandError::database(format!(
+                "Permission denied opening database: {detail}"
+            )));
         }
     };
 
@@ -466,27 +565,43 @@ fn run_preflight_step(
     // coordinated read-only DEFERRED snapshot without copying files.
     if shm_guard.is_none() && !has_wal && !has_journal && !shm_path.exists() {
         drop(db_file);
-        return match validate_readonly_snapshot(path)? {
+        return match validate_readonly_snapshot(path, deadline)? {
             ReadOnlySnapshotOutcome::Validated => Ok(PreflightStep::Done),
-            ReadOnlySnapshotOutcome::NeedsQuiescentRecovery => Ok(PreflightStep::RetryContention),
+            ReadOnlySnapshotOutcome::NeedsRetry(detail) => {
+                Ok(PreflightStep::RetryContention(detail))
+            }
         };
     }
 
     // Quiescent sidecar path: lock `-wal` / `-journal` shared alongside `db_file` so no writer
     // can modify or checkpoint them while we copy through our locked handles into a temp dir.
-    let mut wal_file = match try_lock_shared_readonly(wal_path, true)? {
+    let mut wal_file = match try_lock_shared_readonly(wal_path, "WAL sidecar", true)? {
         SharedLockResult::Locked(f) => Some(f),
-        SharedLockResult::Busy => return Ok(PreflightStep::RetryContention),
+        SharedLockResult::Busy(detail) => return Ok(PreflightStep::RetryContention(detail)),
+        SharedLockResult::SidecarPermissionDenied(detail) => {
+            return Ok(PreflightStep::RetrySidecarPermission {
+                sidecar: "-wal",
+                detail,
+            });
+        }
         SharedLockResult::Missing => None,
     };
-    let mut journal_file = match try_lock_shared_readonly(journal_path, true)? {
+    let mut journal_file = match try_lock_shared_readonly(journal_path, "journal sidecar", true)? {
         SharedLockResult::Locked(f) => Some(f),
-        SharedLockResult::Busy => return Ok(PreflightStep::RetryContention),
+        SharedLockResult::Busy(detail) => return Ok(PreflightStep::RetryContention(detail)),
+        SharedLockResult::SidecarPermissionDenied(detail) => {
+            return Ok(PreflightStep::RetrySidecarPermission {
+                sidecar: "-journal",
+                detail,
+            });
+        }
         SharedLockResult::Missing => None,
     };
     // If a live WAL connection created `-shm` while we were taking shared sidecar locks, re-probe.
     if shm_guard.is_none() && shm_path.exists() {
-        return Ok(PreflightStep::RetryContention);
+        return Ok(PreflightStep::RetryContention(
+            "SHM sidecar appeared during quiescent probe".into(),
+        ));
     }
 
     let inspect_dir = tempfile::tempdir().map_err(|e| {
@@ -509,7 +624,7 @@ fn run_preflight_step(
     let mut inspect_conn = Connection::open(&staged_db)
         .map_err(|e| TaskCommandError::database(format!("Database unreadable or corrupt: {e}")))?;
     inspect_conn
-        .busy_timeout(PREFLIGHT_TIMEOUT)
+        .busy_timeout(remaining_budget(deadline))
         .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
     let tx = inspect_conn
         .transaction_with_behavior(TransactionBehavior::Deferred)
@@ -519,32 +634,61 @@ fn run_preflight_step(
 }
 
 /// Validates any existing database file (clean, active WAL, interrupted WAL, or hot rollback
-/// journal) within a single bounded 5-second coordination window (matching SQLite `busy_timeout`):
+/// journal) within the caller's unified 5-second open coordination deadline:
 /// - Never takes an exclusive lock on main DB / `-wal` / `-journal` (only shared read locks), so
 ///   concurrent openers and header checks never self-block with Windows lock violation (error 33).
 /// - Uses SQLite's native `SQLITE_OPEN_READ_ONLY` `BEGIN DEFERRED` MVCC snapshot whenever a live
 ///   connection is active or no sidecars exist.
 /// - Stages a locked read-only copy into a disposable temp dir only when sidecars are proven
 ///   quiescent, guaranteeing zero byte mutation on rejected invalid databases.
-fn preflight_existing_database(path: &Path) -> Result<(), TaskCommandError> {
+/// - Limits Windows sidecar `PermissionDenied` (`STATUS_DELETE_PENDING`) retries to a short
+///   150 ms grace window so permanent ACL denials fail fast with their true permission error.
+fn preflight_existing_database(path: &Path, deadline: Instant) -> Result<(), TaskCommandError> {
     if path == Path::new(":memory:") {
         return Ok(());
     }
     let wal_path = sidecar_path(path, "-wal");
     let shm_path = sidecar_path(path, "-shm");
     let journal_path = sidecar_path(path, "-journal");
-    let deadline = Instant::now() + PREFLIGHT_TIMEOUT;
+    let mut sidecar_denied_since: Option<(Instant, &'static str)> = None;
 
     loop {
-        match run_preflight_step(path, &wal_path, &shm_path, &journal_path)? {
+        match run_preflight_step(path, &wal_path, &shm_path, &journal_path, deadline)? {
             PreflightStep::Done => return Ok(()),
-            PreflightStep::RetryContention => {
-                if Instant::now() >= deadline {
-                    return Err(TaskCommandError::database(
-                        "Database remained locked during schema preflight; please retry",
-                    ));
+            PreflightStep::RetrySidecarPermission { sidecar, detail } => {
+                let now_inst = Instant::now();
+                let started = match sidecar_denied_since {
+                    Some((since, prev)) if prev == sidecar => since,
+                    _ => {
+                        sidecar_denied_since = Some((now_inst, sidecar));
+                        now_inst
+                    }
+                };
+                if now_inst.duration_since(started) >= SIDECAR_DELETE_PENDING_GRACE
+                    || now_inst >= deadline
+                {
+                    return Err(TaskCommandError::database(format!(
+                        "Permission denied accessing database sidecar ({sidecar}): {detail}"
+                    )));
                 }
-                std::thread::sleep(PREFLIGHT_RETRY_DELAY);
+                let grace_remaining =
+                    SIDECAR_DELETE_PENDING_GRACE.saturating_sub(now_inst.duration_since(started));
+                let sleep_for = PREFLIGHT_RETRY_DELAY
+                    .min(grace_remaining)
+                    .min(remaining_budget(deadline));
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
+            }
+            PreflightStep::RetryContention(detail) => {
+                sidecar_denied_since = None;
+                let remaining = remaining_budget(deadline);
+                if remaining.is_zero() {
+                    return Err(TaskCommandError::database(format!(
+                        "Database remained locked during schema preflight ({detail}); please retry"
+                    )));
+                }
+                std::thread::sleep(PREFLIGHT_RETRY_DELAY.min(remaining));
             }
         }
     }
@@ -554,8 +698,8 @@ fn verify_v1_schema_raw(connection: &Connection) -> Result<(), RawValidateError>
     let quick_check: String = connection
         .query_row("PRAGMA quick_check", [], |r| r.get(0))
         .map_err(|e| {
-            if is_readonly_recovery_error(&e) {
-                RawValidateError::ReadOnlyRecovery
+            if is_transient_sqlite_error(&e) {
+                RawValidateError::Transient(e.to_string())
             } else {
                 RawValidateError::Command(TaskCommandError::database(format!(
                     "Database integrity check failed: {e}"
@@ -574,9 +718,9 @@ fn verify_v1_schema_raw(connection: &Connection) -> Result<(), RawValidateError>
 fn verify_v1_schema(connection: &Connection) -> Result<(), TaskCommandError> {
     match verify_v1_schema_raw(connection) {
         Ok(()) => Ok(()),
-        Err(RawValidateError::ReadOnlyRecovery) => Err(TaskCommandError::database(
-            "Database requires recovery and cannot be read in read-only mode",
-        )),
+        Err(RawValidateError::Transient(detail)) => Err(TaskCommandError::database(format!(
+            "Database remained unavailable during schema verification: {detail}"
+        ))),
         Err(RawValidateError::Command(err)) => Err(err),
     }
 }
@@ -654,21 +798,26 @@ fn verify_v1_structure(connection: &Connection) -> Result<(), TaskCommandError> 
 
 impl Database {
     pub fn open_for_tasks(path: &Path) -> Result<Self, TaskCommandError> {
+        // Single unified coordination deadline covering per-path gate queuing, preflight checks,
+        // and live schema validation/initialization waits.
+        let deadline = Instant::now() + OPEN_COORDINATION_TIMEOUT;
+
         // Serialize concurrent same-process opens for the same path during preflight/init only
         // (released before returning so independent connections still execute CRUD concurrently).
-        let open_gate = (path != Path::new(":memory:")).then(|| open_gate_for(path));
-        let _open_guard = open_gate
-            .as_ref()
-            .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
+        let _open_guard = if path != Path::new(":memory:") {
+            Some(open_gate_for(path).lock_until(deadline)?)
+        } else {
+            None
+        };
 
         // Validate existing files (and any uncheckpointed WAL/journal sidecars) before read-write
         // open so rejected databases are never checkpointed or mutated.
-        preflight_existing_database(path)?;
+        preflight_existing_database(path, deadline)?;
 
         let mut connection = Connection::open(path)
             .map_err(|e| TaskCommandError::database(format!("Failed to open database: {e}")))?;
         connection
-            .busy_timeout(Duration::from_secs(5))
+            .busy_timeout(remaining_budget(deadline))
             .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
         // Defense-in-depth: prevent close-time WAL checkpointing if live re-validation rejects.
         connection
@@ -711,12 +860,16 @@ impl Database {
                 TaskCommandError::database(format!("Failed to commit schema transaction: {e}"))
             })?;
         }
-        // Database is now verified valid v1; restore normal close-time WAL checkpointing.
+        // Database is now verified valid v1; restore normal close-time WAL checkpointing and
+        // standard 5-second CRUD busy timeout.
         connection
             .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)
             .map_err(|e| {
                 TaskCommandError::database(format!("Failed to restore checkpoint behavior: {e}"))
             })?;
+        connection
+            .busy_timeout(OPEN_COORDINATION_TIMEOUT)
+            .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
         let current_journal_mode: String = connection
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .map_err(|e| {

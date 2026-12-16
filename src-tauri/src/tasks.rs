@@ -1885,4 +1885,145 @@ mod tests {
             before_shm
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn fails_fast_with_permission_error_on_permanent_sidecar_acl_denial() {
+        use crate::database::sidecar_path;
+        use rusqlite::config::DbConfig;
+        use std::{fs::File, path::PathBuf, process::Command, time::Instant};
+
+        struct RestoreAclGuard {
+            path: PathBuf,
+            acl_sid: String,
+        }
+        impl Drop for RestoreAclGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("icacls")
+                    .arg(&self.path)
+                    .args(["/remove:d", &self.acl_sid])
+                    .output();
+            }
+        }
+
+        let whoami = Command::new("whoami")
+            .args(["/user", "/fo", "csv", "/nh"])
+            .output()
+            .expect("whoami /user should succeed");
+        assert!(whoami.status.success());
+        let line = String::from_utf8_lossy(&whoami.stdout);
+        let sid = line
+            .trim()
+            .rsplit(',')
+            .next()
+            .expect("whoami CSV should contain SID")
+            .trim_matches('"')
+            .to_owned();
+        assert!(sid.starts_with("S-1-"), "unexpected SID format");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("perm-shm.db");
+        drop(Database::open_for_tasks(&path).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL; \
+                 INSERT INTO app_settings VALUES ('perm-sentinel', 'committed', 'now');",
+            )
+            .unwrap();
+        }
+        let shm = sidecar_path(&path, "-shm");
+        let wal = sidecar_path(&path, "-wal");
+        assert!(shm.exists());
+        let before_db = std::fs::read(&path).unwrap();
+        let before_wal = std::fs::read(&wal).unwrap();
+
+        let acl_sid = format!("*{sid}");
+        let deny_rule = format!("{acl_sid}:(R)");
+        let deny = Command::new("icacls")
+            .arg(&shm)
+            .args(["/deny", &deny_rule])
+            .output()
+            .expect("icacls /deny should execute");
+        assert!(
+            deny.status.success(),
+            "icacls /deny failed: {}",
+            String::from_utf8_lossy(&deny.stderr)
+        );
+        let _restore = RestoreAclGuard {
+            path: shm.clone(),
+            acl_sid,
+        };
+
+        assert_eq!(
+            File::open(&shm).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let started = Instant::now();
+        let err = match Database::open_for_tasks(&path) {
+            Ok(_) => panic!("expected permanent SHM ACL denial to fail"),
+            Err(err) => err,
+        };
+        let elapsed = started.elapsed();
+
+        assert_eq!(err.code, TaskErrorCode::DatabaseError);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "permanent sidecar ACL denial must fail fast, took {elapsed:?}"
+        );
+        assert!(
+            err.message.contains("Permission denied") && err.message.contains("-shm"),
+            "expected preserved sidecar permission error, got: {}",
+            err.message
+        );
+        assert!(
+            !err.message.contains("remained locked"),
+            "must not mask permanent ACL denial as lock contention: {}",
+            err.message
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before_db);
+        assert_eq!(std::fs::read(&wal).unwrap(), before_wal);
+    }
+
+    #[test]
+    fn bounds_queued_openers_within_single_coordination_deadline() {
+        use std::{fs::File, time::Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queued-timeout.db");
+        drop(Database::open_for_tasks(&path).unwrap());
+
+        let holder = File::open(&path).unwrap();
+        holder.lock().unwrap();
+
+        let mut handles = Vec::new();
+        for worker in 0..2 {
+            let p = path.clone();
+            handles.push(thread::spawn(move || {
+                let started = Instant::now();
+                let err = match Database::open_for_tasks(&p) {
+                    Ok(_) => panic!("worker {worker} unexpectedly opened exclusively locked DB"),
+                    Err(err) => err,
+                };
+                (worker, started.elapsed(), err)
+            }));
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        for handle in handles {
+            let (worker, elapsed, err) = handle.join().unwrap();
+            assert_eq!(err.code, TaskErrorCode::DatabaseError);
+            assert!(
+                elapsed <= Duration::from_secs(6),
+                "worker {worker} exceeded unified 5s coordination deadline: {elapsed:?}"
+            );
+        }
+        drop(holder);
+
+        // Once the external lock is released, opening must succeed immediately.
+        assert!(Database::open_for_tasks(&path).is_ok());
+    }
 }
