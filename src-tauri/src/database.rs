@@ -5,11 +5,14 @@ use crate::tasks::{
     ListTasksResponse, SetTaskCompletedRequest, TaskCommandError, TaskItem, UpdateTaskRequest,
     TASK_SCHEMA_VERSION,
 };
-use rusqlite::{backup::Backup, config::DbConfig, params, Connection, TransactionBehavior};
+use rusqlite::{
+    backup::Backup, config::DbConfig, params, Connection, ErrorCode, OpenFlags, TransactionBehavior,
+};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
-    io::Read,
+    fs::{File, TryLockError},
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -115,16 +118,39 @@ pub struct Database {
     path: PathBuf,
 }
 
-fn validate_existing_schema_or_empty(connection: &Connection) -> Result<bool, TaskCommandError> {
+enum RawValidateError {
+    ReadOnlyRecovery,
+    Command(TaskCommandError),
+}
+
+fn is_readonly_recovery_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if ffi.code == ErrorCode::ReadOnly || ffi.extended_code == 776
+    )
+}
+
+fn validate_existing_schema_or_empty_raw(
+    connection: &Connection,
+) -> Result<bool, RawValidateError> {
     let exists: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
             [],
             |r| r.get(0),
         )
-        .map_err(|e| TaskCommandError::database(format!("Database unreadable or corrupt: {e}")))?;
+        .map_err(|e| {
+            if is_readonly_recovery_error(&e) {
+                RawValidateError::ReadOnlyRecovery
+            } else {
+                RawValidateError::Command(TaskCommandError::database(format!(
+                    "Database unreadable or corrupt: {e}"
+                )))
+            }
+        })?;
     if exists {
-        verify_v1_schema(connection)?;
+        verify_v1_schema_raw(connection)?;
         Ok(true)
     } else {
         let count: i64 = connection
@@ -133,56 +159,204 @@ fn validate_existing_schema_or_empty(connection: &Connection) -> Result<bool, Ta
                 [],
                 |r| r.get(0),
             )
-            .map_err(|e| TaskCommandError::database(format!("Database inspection failed: {e}")))?;
+            .map_err(|e| {
+                if is_readonly_recovery_error(&e) {
+                    RawValidateError::ReadOnlyRecovery
+                } else {
+                    RawValidateError::Command(TaskCommandError::database(format!(
+                        "Database inspection failed: {e}"
+                    )))
+                }
+            })?;
         if count != 0 {
-            return Err(TaskCommandError::schema(
+            return Err(RawValidateError::Command(TaskCommandError::schema(
                 "Unrecognized database; refusing initialization",
-            ));
+            )));
         }
         Ok(false)
     }
 }
 
-fn inspect_staged_copy(
+fn validate_existing_schema_or_empty(connection: &Connection) -> Result<bool, TaskCommandError> {
+    match validate_existing_schema_or_empty_raw(connection) {
+        Ok(initialized) => Ok(initialized),
+        Err(RawValidateError::ReadOnlyRecovery) => Err(TaskCommandError::database(
+            "Database requires recovery and cannot be read in read-only mode",
+        )),
+        Err(RawValidateError::Command(err)) => Err(err),
+    }
+}
+
+enum ReadOnlySnapshotOutcome {
+    Validated,
+    NeedsQuiescentRecovery,
+}
+
+fn validate_readonly_snapshot(path: &Path) -> Result<ReadOnlySnapshotOutcome, TaskCommandError> {
+    let mut ro = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(conn) => conn,
+        Err(e) if is_readonly_recovery_error(&e) => {
+            return Ok(ReadOnlySnapshotOutcome::NeedsQuiescentRecovery);
+        }
+        Err(e) => {
+            return Err(TaskCommandError::database(format!(
+                "Database unreadable or corrupt: {e}"
+            )));
+        }
+    };
+    ro.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
+    let tx = match ro.transaction_with_behavior(TransactionBehavior::Deferred) {
+        Ok(tx) => tx,
+        Err(e) if is_readonly_recovery_error(&e) => {
+            return Ok(ReadOnlySnapshotOutcome::NeedsQuiescentRecovery);
+        }
+        Err(e) => {
+            return Err(TaskCommandError::database(format!(
+                "Database unreadable or corrupt: {e}"
+            )));
+        }
+    };
+    match validate_existing_schema_or_empty_raw(&tx) {
+        Ok(_) => Ok(ReadOnlySnapshotOutcome::Validated),
+        Err(RawValidateError::ReadOnlyRecovery) => {
+            Ok(ReadOnlySnapshotOutcome::NeedsQuiescentRecovery)
+        }
+        Err(RawValidateError::Command(err)) => Err(err),
+    }
+}
+
+enum TryOpenLock {
+    Locked(File),
+    Busy,
+    Missing,
+}
+
+fn try_lock_readonly(path: &Path) -> Result<TryOpenLock, TaskCommandError> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TryOpenLock::Missing),
+        Err(e) => {
+            return Err(TaskCommandError::database(format!(
+                "Failed to open file for inspection: {e}"
+            )));
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(TryOpenLock::Locked(file)),
+        Err(TryLockError::WouldBlock) => Ok(TryOpenLock::Busy),
+        Err(TryLockError::Error(e)) => Err(TaskCommandError::database(format!(
+            "Failed to coordinate inspection lock: {e}"
+        ))),
+    }
+}
+
+fn copy_locked_file(
+    source: &mut File,
+    dest_path: &Path,
+    label: &str,
+) -> Result<(), TaskCommandError> {
+    source
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| TaskCommandError::database(format!("Failed to rewind {label}: {e}")))?;
+    let mut dest = File::create(dest_path)
+        .map_err(|e| TaskCommandError::database(format!("Failed to stage {label}: {e}")))?;
+    std::io::copy(source, &mut dest)
+        .map_err(|e| TaskCommandError::database(format!("Failed to copy {label}: {e}")))?;
+    Ok(())
+}
+
+enum QuiescentInspectOutcome {
+    Validated,
+    LiveConnectionActive,
+}
+
+/// Attempts exclusive OS read-only locks across `-shm`, main DB, `-wal`, and `-journal` before
+/// copying bytes through those locked handles into a disposable temp dir.
+/// - If any lock returns `WouldBlock` (or `-shm` appears mid-lock), a live SQLite connection is
+///   active, so the caller uses SQLite's own coordinated `SQLITE_OPEN_READ_ONLY` MVCC snapshot
+///   instead of copying files.
+/// - If all locks succeed, the database is quiescent: no concurrent writer/checkpoint can mutate
+///   the files while we copy, and the original main DB, `-wal`, `-shm`, and `-journal` remain
+///   byte-for-byte untouched even if validation rejects them.
+fn inspect_locked_quiescent_copy(
     path: &Path,
     wal_path: &Path,
+    shm_path: &Path,
     journal_path: &Path,
-) -> Result<(), TaskCommandError> {
+) -> Result<QuiescentInspectOutcome, TaskCommandError> {
+    let had_shm = shm_path.exists();
+    let shm_guard = match try_lock_readonly(shm_path)? {
+        TryOpenLock::Busy => return Ok(QuiescentInspectOutcome::LiveConnectionActive),
+        TryOpenLock::Locked(f) => Some(f),
+        TryOpenLock::Missing => None,
+    };
+    let mut db_file = match try_lock_readonly(path)? {
+        TryOpenLock::Busy => return Ok(QuiescentInspectOutcome::LiveConnectionActive),
+        TryOpenLock::Locked(f) => f,
+        TryOpenLock::Missing => {
+            return Err(TaskCommandError::database(
+                "Database file disappeared during inspection",
+            ));
+        }
+    };
+    let mut wal_file = match try_lock_readonly(wal_path)? {
+        TryOpenLock::Busy => return Ok(QuiescentInspectOutcome::LiveConnectionActive),
+        TryOpenLock::Locked(f) => Some(f),
+        TryOpenLock::Missing => None,
+    };
+    let mut journal_file = match try_lock_readonly(journal_path)? {
+        TryOpenLock::Busy => return Ok(QuiescentInspectOutcome::LiveConnectionActive),
+        TryOpenLock::Locked(f) => Some(f),
+        TryOpenLock::Missing => None,
+    };
+    // If a live WAL connection created `-shm` while we were locking the other files, defer to
+    // SQLite's coordinated read-only snapshot rather than staging a potentially mixed copy.
+    if !had_shm && shm_path.exists() {
+        return Ok(QuiescentInspectOutcome::LiveConnectionActive);
+    }
+
     let inspect_dir = tempfile::tempdir().map_err(|e| {
         TaskCommandError::database(format!("Failed to create schema inspection directory: {e}"))
     })?;
     let staged_db = inspect_dir.path().join("inspect.db");
-    std::fs::copy(path, &staged_db).map_err(|e| {
-        TaskCommandError::database(format!("Failed to stage database for inspection: {e}"))
-    })?;
-    if wal_path.exists() {
-        std::fs::copy(wal_path, sidecar_path(&staged_db, "-wal")).map_err(|e| {
-            TaskCommandError::database(format!("Failed to stage WAL for inspection: {e}"))
-        })?;
+    copy_locked_file(&mut db_file, &staged_db, "database")?;
+    if let Some(ref mut wal) = wal_file {
+        copy_locked_file(wal, &sidecar_path(&staged_db, "-wal"), "WAL")?;
     }
-    if journal_path.exists() {
-        std::fs::copy(journal_path, sidecar_path(&staged_db, "-journal")).map_err(|e| {
-            TaskCommandError::database(format!("Failed to stage journal for inspection: {e}"))
-        })?;
+    if let Some(ref mut journal) = journal_file {
+        copy_locked_file(journal, &sidecar_path(&staged_db, "-journal"), "journal")?;
     }
+    // Release source locks promptly before running SQLite validation on the private temp copy.
+    drop(journal_file);
+    drop(wal_file);
+    drop(db_file);
+    drop(shm_guard);
 
-    let inspect_conn = Connection::open(&staged_db)
+    let mut inspect_conn = Connection::open(&staged_db)
         .map_err(|e| TaskCommandError::database(format!("Database unreadable or corrupt: {e}")))?;
     inspect_conn
         .busy_timeout(Duration::from_secs(5))
         .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
-    validate_existing_schema_or_empty(&inspect_conn)?;
-    Ok(())
+    let tx = inspect_conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|e| TaskCommandError::database(format!("Database unreadable or corrupt: {e}")))?;
+    validate_existing_schema_or_empty(&tx)?;
+    Ok(QuiescentInspectOutcome::Validated)
 }
 
-/// Validates any existing database file (including interrupted WAL/journal sidecars) without
-/// opening the target path read-write, preventing SQLite recovery or close-time WAL checkpointing
-/// from mutating a database that will be rejected.
+/// Validates any existing database file (including live WAL writers, interrupted WAL sidecars,
+/// and hot rollback journals) without mutating rejected files:
+/// - When a live SQLite connection holds locks (e.g. active writer/checkpoint), validates directly
+///   through a coordinated `SQLITE_OPEN_READ_ONLY` `BEGIN DEFERRED` MVCC snapshot.
+/// - When sidecars exist with no live connection (interrupted WAL or hot journal), copies bytes
+///   under exclusive read-only OS file locks into a disposable temp directory for inspection.
 fn preflight_existing_database(path: &Path) -> Result<(), TaskCommandError> {
     if path == Path::new(":memory:") {
         return Ok(());
     }
     let wal_path = sidecar_path(path, "-wal");
+    let shm_path = sidecar_path(path, "-shm");
     let journal_path = sidecar_path(path, "-journal");
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
@@ -212,7 +386,7 @@ fn preflight_existing_database(path: &Path) -> Result<(), TaskCommandError> {
     // Check SQLite magic header with a pure read-only OS handle first.
     {
         let mut header = [0u8; 16];
-        let mut file = std::fs::File::open(path).map_err(|e| {
+        let mut file = File::open(path).map_err(|e| {
             TaskCommandError::database(format!("Failed to open database file: {e}"))
         })?;
         let n = file.read(&mut header).map_err(|e| {
@@ -225,28 +399,64 @@ fn preflight_existing_database(path: &Path) -> Result<(), TaskCommandError> {
         }
     }
 
-    // Retry once on transient copy/read errors in case another live WAL writer was mid-checkpoint;
-    // return deterministic SchemaError immediately without retrying.
-    match inspect_staged_copy(path, &wal_path, &journal_path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.code == crate::tasks::TaskErrorCode::SchemaError => Err(err),
-        Err(_) => {
-            std::thread::sleep(Duration::from_millis(25));
-            inspect_staged_copy(path, &wal_path, &journal_path)
+    // Fast path: clean database with no WAL/SHM/journal sidecars uses SQLite's read-only snapshot.
+    if !wal_path.exists() && !shm_path.exists() && !journal_path.exists() {
+        if let ReadOnlySnapshotOutcome::Validated = validate_readonly_snapshot(path)? {
+            return Ok(());
         }
+    }
+
+    // Bounded state-transition loop (max 3 transitions) handles a live writer opening or closing
+    // between lock-probing and read-only snapshot acquisition without hiding torn copies.
+    for _ in 0..3 {
+        match inspect_locked_quiescent_copy(path, &wal_path, &shm_path, &journal_path)? {
+            QuiescentInspectOutcome::Validated => return Ok(()),
+            QuiescentInspectOutcome::LiveConnectionActive => {
+                match validate_readonly_snapshot(path)? {
+                    ReadOnlySnapshotOutcome::Validated => return Ok(()),
+                    ReadOnlySnapshotOutcome::NeedsQuiescentRecovery => continue,
+                }
+            }
+        }
+    }
+
+    Err(TaskCommandError::database(
+        "Database remained busy during schema preflight; please retry",
+    ))
+}
+
+fn verify_v1_schema_raw(connection: &Connection) -> Result<(), RawValidateError> {
+    let quick_check: String = connection
+        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+        .map_err(|e| {
+            if is_readonly_recovery_error(&e) {
+                RawValidateError::ReadOnlyRecovery
+            } else {
+                RawValidateError::Command(TaskCommandError::database(format!(
+                    "Database integrity check failed: {e}"
+                )))
+            }
+        })?;
+    if quick_check != "ok" {
+        return Err(RawValidateError::Command(TaskCommandError::schema(
+            format!("Database integrity check failed: {quick_check}"),
+        )));
+    }
+    verify_v1_structure(connection).map_err(RawValidateError::Command)
+}
+
+#[cfg(test)]
+fn verify_v1_schema(connection: &Connection) -> Result<(), TaskCommandError> {
+    match verify_v1_schema_raw(connection) {
+        Ok(()) => Ok(()),
+        Err(RawValidateError::ReadOnlyRecovery) => Err(TaskCommandError::database(
+            "Database requires recovery and cannot be read in read-only mode",
+        )),
+        Err(RawValidateError::Command(err)) => Err(err),
     }
 }
 
-fn verify_v1_schema(connection: &Connection) -> Result<(), TaskCommandError> {
-    let quick_check: String = connection
-        .query_row("PRAGMA quick_check", [], |r| r.get(0))
-        .map_err(|e| TaskCommandError::database(format!("Database integrity check failed: {e}")))?;
-    if quick_check != "ok" {
-        return Err(TaskCommandError::schema(format!(
-            "Database integrity check failed: {quick_check}"
-        )));
-    }
-
+fn verify_v1_structure(connection: &Connection) -> Result<(), TaskCommandError> {
     let (count, max_version, min_version): (i64, i64, Option<i64>) = connection
         .query_row(
             "SELECT COUNT(*), COALESCE(MAX(version),0), MIN(version) FROM schema_migrations",
@@ -335,22 +545,36 @@ impl Database {
                 TaskCommandError::database(format!("Failed to configure checkpoint guard: {e}"))
             })?;
 
-        let initialized = validate_existing_schema_or_empty(&connection)?;
+        let initialized = {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Deferred)
+                .map_err(|e| {
+                    TaskCommandError::database(format!(
+                        "Failed to start schema verification transaction: {e}"
+                    ))
+                })?;
+            validate_existing_schema_or_empty(&tx)?
+        };
         if !initialized {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| {
                     TaskCommandError::database(format!("Failed to start schema transaction: {e}"))
                 })?;
-            tx.execute_batch(include_str!("schema-v1.sql"))
-                .map_err(|e| TaskCommandError::schema(format!("Failed to apply v1 schema: {e}")))?;
-            tx.execute(
-                "INSERT INTO schema_migrations VALUES(1,'initial_phase1_schema',?)",
-                [now()],
-            )
-            .map_err(|e| {
-                TaskCommandError::schema(format!("Failed to record schema version: {e}"))
-            })?;
+            // Re-check inside BEGIN IMMEDIATE so concurrent first-open initializers do not race.
+            if !validate_existing_schema_or_empty(&tx)? {
+                tx.execute_batch(include_str!("schema-v1.sql"))
+                    .map_err(|e| {
+                        TaskCommandError::schema(format!("Failed to apply v1 schema: {e}"))
+                    })?;
+                tx.execute(
+                    "INSERT INTO schema_migrations VALUES(1,'initial_phase1_schema',?)",
+                    [now()],
+                )
+                .map_err(|e| {
+                    TaskCommandError::schema(format!("Failed to record schema version: {e}"))
+                })?;
+            }
             tx.commit().map_err(|e| {
                 TaskCommandError::database(format!("Failed to commit schema transaction: {e}"))
             })?;
@@ -361,9 +585,23 @@ impl Database {
             .map_err(|e| {
                 TaskCommandError::database(format!("Failed to restore checkpoint behavior: {e}"))
             })?;
+        let current_journal_mode: String = connection
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(|e| {
+                TaskCommandError::database(format!("Failed to query journal mode: {e}"))
+            })?;
+        if !current_journal_mode.eq_ignore_ascii_case("wal") {
+            connection
+                .execute_batch("PRAGMA journal_mode=WAL;")
+                .map_err(|e| {
+                    TaskCommandError::database(format!("Failed to enable WAL mode: {e}"))
+                })?;
+        }
         connection
-            .execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
-            .map_err(|e| TaskCommandError::database(format!("Failed to configure PRAGMAs: {e}")))?;
+            .execute_batch("PRAGMA foreign_keys=ON;")
+            .map_err(|e| {
+                TaskCommandError::database(format!("Failed to enable foreign keys: {e}"))
+            })?;
         Ok(Self {
             connection,
             path: path.to_owned(),

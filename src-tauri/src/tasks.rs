@@ -1649,4 +1649,112 @@ mod tests {
         assert_eq!(listed.tasks[0].title, "title-19");
         assert_eq!(listed.tasks[0].notes, "notes-19");
     }
+
+    #[test]
+    fn opens_cleanly_under_active_wal_writer_and_truncate_checkpoints() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint-stress.db");
+        {
+            let mut db = Database::open_for_tasks(&path).unwrap();
+            let conn = db.connection_mut();
+            conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            let tx = conn.transaction().unwrap();
+            let payload = "x".repeat(8192);
+            for n in 0..400 {
+                tx.execute(
+                    "INSERT INTO app_settings VALUES(?1, ?2, 'now')",
+                    params![format!("bulk-{n}"), &payload],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            let _: (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .unwrap();
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&stop);
+        let writer_path = path.clone();
+        let writer = thread::spawn(move || {
+            let mut conn = Connection::open(&writer_path).unwrap();
+            conn.busy_timeout(Duration::from_secs(5)).unwrap();
+            conn.execute_batch("PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            let mut rounds = 0usize;
+            while !signal.load(Ordering::Relaxed) && rounds < 40 {
+                let tx = conn.transaction().unwrap();
+                tx.execute("DELETE FROM app_settings WHERE key LIKE 'bulk-%'", [])
+                    .unwrap();
+                let payload = "y".repeat(if rounds % 2 == 0 { 16384 } else { 256 });
+                for n in 0..400 {
+                    tx.execute(
+                        "INSERT INTO app_settings VALUES(?1, ?2, 'now')",
+                        params![format!("bulk-{n}"), &payload],
+                    )
+                    .unwrap();
+                }
+                tx.commit().unwrap();
+                let _: (i64, i64, i64) = conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .unwrap();
+                rounds += 1;
+            }
+            rounds
+        });
+
+        for iter in 0..40 {
+            let mut opened = Database::open_for_tasks(&path)
+                .unwrap_or_else(|e| panic!("concurrent open {iter} failed: {e:?}"));
+            let listed = opened.list_tasks(ListTasksRequest::default()).unwrap();
+            assert_eq!(listed.schema_version, 1);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let rounds = writer.join().unwrap();
+        assert!(rounds > 0, "expected writer to complete checkpoint rounds");
+
+        let mut verify = Database::open_for_tasks(&path).unwrap();
+        let integrity: String = verify
+            .connection_mut()
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+    }
+
+    #[test]
+    fn handles_simultaneous_first_open_initialization_across_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("concurrent-init.db");
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+
+        let mut handles = Vec::new();
+        for idx in 0..4 {
+            let p = path.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let mut db = Database::open_for_tasks(&p).unwrap();
+                db.create_task(CreateTaskRequest {
+                    title: format!("同時初始化任務 {idx}"),
+                    notes: None,
+                })
+                .unwrap()
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let mut verify = Database::open_for_tasks(&path).unwrap();
+        let listed = verify.list_tasks(ListTasksRequest::default()).unwrap();
+        assert_eq!(listed.total, 4);
+    }
 }
