@@ -1757,4 +1757,132 @@ mod tests {
         let listed = verify.list_tasks(ListTasksRequest::default()).unwrap();
         assert_eq!(listed.total, 4);
     }
+
+    #[test]
+    fn handles_simultaneous_quiescent_wal_opens_valid_and_invalid() {
+        use crate::database::sidecar_path;
+        use rusqlite::config::DbConfig;
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Valid multi-megabyte quiescent WAL+SHM database opened by 4 simultaneous threads
+        //    across repeated rounds (reproducing Windows os error 33 header-read contention).
+        for round in 0..4 {
+            let path = dir.path().join(format!("quiescent-valid-{round}.db"));
+            {
+                let mut conn = Connection::open(&path).unwrap();
+                conn.execute_batch(include_str!("schema-v1.sql")).unwrap();
+                conn.execute_batch(
+                    "INSERT INTO schema_migrations VALUES (1, 'initial_phase1_schema', 'now'); \
+                     PRAGMA journal_mode = WAL; \
+                     PRAGMA wal_autocheckpoint = 0;",
+                )
+                .unwrap();
+                let tx = conn.transaction().unwrap();
+                let payload = "x".repeat(32768);
+                for n in 0..256 {
+                    tx.execute(
+                        "INSERT INTO app_settings VALUES (?1, ?2, 'now')",
+                        params![format!("bulk-{n}"), &payload],
+                    )
+                    .unwrap();
+                }
+                tx.commit().unwrap();
+                let _: (i64, i64, i64) = conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .unwrap();
+                conn.execute(
+                    "INSERT INTO app_settings VALUES ('last', 'uncheckpointed', 'now')",
+                    [],
+                )
+                .unwrap();
+                conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                    .unwrap();
+            }
+
+            let barrier = Arc::new(Barrier::new(4));
+            let mut handles = Vec::new();
+            for worker in 0..4 {
+                let p = path.clone();
+                let b = Arc::clone(&barrier);
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    let mut db = Database::open_for_tasks(&p)
+                        .unwrap_or_else(|e| panic!("round {round} worker {worker} failed: {e:?}"));
+                    db.create_task(CreateTaskRequest {
+                        title: format!("靜止並發 r{round}-w{worker}"),
+                        notes: None,
+                    })
+                    .unwrap();
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            let mut verify = Database::open_for_tasks(&path).unwrap();
+            assert_eq!(
+                verify
+                    .list_tasks(ListTasksRequest::default())
+                    .unwrap()
+                    .total,
+                4
+            );
+            let integrity: String = verify
+                .connection_mut()
+                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(integrity, "ok");
+        }
+
+        // 2. Invalid quiescent WAL+SHM database opened by 4 simultaneous threads: all 4 must
+        //    return SchemaError and leave main DB, -wal, and -shm byte-for-byte unchanged.
+        let bad_path = dir.path().join("quiescent-invalid.db");
+        let bad_wal = sidecar_path(&bad_path, "-wal");
+        let bad_shm = sidecar_path(&bad_path, "-shm");
+        {
+            let conn = Connection::open(&bad_path).unwrap();
+            conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+                .unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            conn.execute_batch(include_str!("schema-v1.sql")).unwrap();
+            conn.execute(
+                "INSERT INTO schema_migrations VALUES (1, 'initial_phase1_schema', 'now')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("DROP INDEX idx_tasks_status_planned_date;")
+                .unwrap();
+        }
+        let before_db = std::fs::read(&bad_path).unwrap();
+        let before_wal = std::fs::read(&bad_wal).unwrap();
+        let before_shm = bad_shm.exists().then(|| std::fs::read(&bad_shm).unwrap());
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let p = bad_path.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                match Database::open_for_tasks(&p) {
+                    Ok(_) => panic!("expected invalid quiescent WAL DB to be rejected"),
+                    Err(err) => err.code,
+                }
+            }));
+        }
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), TaskErrorCode::SchemaError);
+        }
+        assert_eq!(std::fs::read(&bad_path).unwrap(), before_db);
+        assert_eq!(std::fs::read(&bad_wal).unwrap(), before_wal);
+        assert_eq!(
+            bad_shm.exists().then(|| std::fs::read(&bad_shm).unwrap()),
+            before_shm
+        );
+    }
 }

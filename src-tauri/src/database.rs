@@ -10,11 +10,12 @@ use rusqlite::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{File, TryLockError},
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 const REQUIRED_V1_TABLE_COLUMNS: [(&str, &[&str]); 6] = [
@@ -123,12 +124,67 @@ enum RawValidateError {
     Command(TaskCommandError),
 }
 
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
+const PREFLIGHT_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+fn canonical_open_key(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let resolved = match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => std::fs::canonicalize(parent)
+            .map(|dir| dir.join(name))
+            .unwrap_or(abs),
+        _ => abs,
+    };
+    let text = resolved.to_string_lossy();
+    #[cfg(windows)]
+    {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text.into_owned()
+    }
+}
+
+fn open_gate_for(path: &Path) -> Arc<Mutex<()>> {
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = canonical_open_key(path);
+    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.retain(|_, gate| Arc::strong_count(gate) > 1);
+    }
+    Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
 fn is_readonly_recovery_error(error: &rusqlite::Error) -> bool {
     matches!(
         error,
         rusqlite::Error::SqliteFailure(ffi, _)
-            if ffi.code == ErrorCode::ReadOnly || ffi.extended_code == 776
+            if ffi.code == ErrorCode::ReadOnly
+                || ffi.code == ErrorCode::DatabaseBusy
+                || ffi.code == ErrorCode::DatabaseLocked
+                || matches!(ffi.extended_code, 520 | 776 | 1288)
     )
+}
+
+fn is_lock_contention_io(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock || matches!(error.raw_os_error(), Some(32 | 33))
+}
+
+/// On Windows NTFS, opening a sidecar (`-shm`, `-wal`, `-journal`) while SQLite is unlinking it
+/// during connection close or checkpoint produces `ERROR_ACCESS_DENIED` (os error 5,
+/// `STATUS_DELETE_PENDING`) or sharing/lock violation (os error 32/33).
+fn is_transient_sidecar_io(error: &std::io::Error) -> bool {
+    is_lock_contention_io(error)
+        || error.kind() == std::io::ErrorKind::PermissionDenied
+        || error.raw_os_error() == Some(5)
 }
 
 fn validate_existing_schema_or_empty_raw(
@@ -226,27 +282,72 @@ fn validate_readonly_snapshot(path: &Path) -> Result<ReadOnlySnapshotOutcome, Ta
     }
 }
 
-enum TryOpenLock {
+enum SharedLockResult {
     Locked(File),
     Busy,
     Missing,
 }
 
-fn try_lock_readonly(path: &Path) -> Result<TryOpenLock, TaskCommandError> {
+fn try_lock_shared_readonly(
+    path: &Path,
+    is_sidecar: bool,
+) -> Result<SharedLockResult, TaskCommandError> {
     let file = match File::open(path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(TryOpenLock::Missing),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SharedLockResult::Missing),
+        Err(e) if is_lock_contention_io(&e) || (is_sidecar && is_transient_sidecar_io(&e)) => {
+            return Ok(SharedLockResult::Busy);
+        }
         Err(e) => {
             return Err(TaskCommandError::database(format!(
                 "Failed to open file for inspection: {e}"
             )));
         }
     };
-    match file.try_lock() {
-        Ok(()) => Ok(TryOpenLock::Locked(file)),
-        Err(TryLockError::WouldBlock) => Ok(TryOpenLock::Busy),
+    match file.try_lock_shared() {
+        Ok(()) => Ok(SharedLockResult::Locked(file)),
+        Err(TryLockError::WouldBlock) => Ok(SharedLockResult::Busy),
+        Err(TryLockError::Error(e))
+            if is_lock_contention_io(&e) || (is_sidecar && is_transient_sidecar_io(&e)) =>
+        {
+            Ok(SharedLockResult::Busy)
+        }
         Err(TryLockError::Error(e)) => Err(TaskCommandError::database(format!(
-            "Failed to coordinate inspection lock: {e}"
+            "Failed to coordinate shared inspection lock: {e}"
+        ))),
+    }
+}
+
+enum ShmProbe {
+    /// No live SQLite connection or inspector holds `-shm`; caller owns the exclusive lock.
+    Quiescent(File),
+    /// A live SQLite WAL connection (reader, writer, or checkpoint) holds `-shm`.
+    LiveBusy,
+    /// `-shm` is in transient Windows `STATUS_DELETE_PENDING` / sharing transition; wait briefly.
+    TransientTransition,
+    /// `-shm` does not exist.
+    Missing,
+}
+
+fn probe_shm_state(shm_path: &Path) -> Result<ShmProbe, TaskCommandError> {
+    let file = match File::open(shm_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ShmProbe::Missing),
+        Err(e) if is_transient_sidecar_io(&e) => return Ok(ShmProbe::TransientTransition),
+        Err(e) => {
+            return Err(TaskCommandError::database(format!(
+                "Failed to open SHM file for inspection: {e}"
+            )));
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => Ok(ShmProbe::Quiescent(file)),
+        Err(TryLockError::WouldBlock) => Ok(ShmProbe::LiveBusy),
+        Err(TryLockError::Error(e)) if is_transient_sidecar_io(&e) => {
+            Ok(ShmProbe::TransientTransition)
+        }
+        Err(TryLockError::Error(e)) => Err(TaskCommandError::database(format!(
+            "Failed to coordinate SHM inspection lock: {e}"
         ))),
     }
 }
@@ -266,54 +367,126 @@ fn copy_locked_file(
     Ok(())
 }
 
-enum QuiescentInspectOutcome {
-    Validated,
-    LiveConnectionActive,
+fn verify_sqlite_header(db_file: &mut File, has_sidecars: bool) -> Result<bool, TaskCommandError> {
+    db_file.seek(SeekFrom::Start(0)).map_err(|e| {
+        TaskCommandError::database(format!("Failed to rewind database header: {e}"))
+    })?;
+    let mut header = [0u8; 16];
+    let n = db_file
+        .read(&mut header)
+        .map_err(|e| TaskCommandError::database(format!("Failed to read database header: {e}")))?;
+    if n == 0 && !has_sidecars {
+        return Ok(false);
+    }
+    if n < 16 || &header != b"SQLite format 3\0" {
+        return Err(TaskCommandError::database(
+            "Database unreadable or corrupt: invalid SQLite header",
+        ));
+    }
+    Ok(true)
 }
 
-/// Attempts exclusive OS read-only locks across `-shm`, main DB, `-wal`, and `-journal` before
-/// copying bytes through those locked handles into a disposable temp dir.
-/// - If any lock returns `WouldBlock` (or `-shm` appears mid-lock), a live SQLite connection is
-///   active, so the caller uses SQLite's own coordinated `SQLITE_OPEN_READ_ONLY` MVCC snapshot
-///   instead of copying files.
-/// - If all locks succeed, the database is quiescent: no concurrent writer/checkpoint can mutate
-///   the files while we copy, and the original main DB, `-wal`, `-shm`, and `-journal` remain
-///   byte-for-byte untouched even if validation rejects them.
-fn inspect_locked_quiescent_copy(
+enum PreflightStep {
+    Done,
+    RetryContention,
+}
+
+fn run_preflight_step(
     path: &Path,
     wal_path: &Path,
     shm_path: &Path,
     journal_path: &Path,
-) -> Result<QuiescentInspectOutcome, TaskCommandError> {
-    let had_shm = shm_path.exists();
-    let shm_guard = match try_lock_readonly(shm_path)? {
-        TryOpenLock::Busy => return Ok(QuiescentInspectOutcome::LiveConnectionActive),
-        TryOpenLock::Locked(f) => Some(f),
-        TryOpenLock::Missing => None,
-    };
-    let mut db_file = match try_lock_readonly(path)? {
-        TryOpenLock::Busy => return Ok(QuiescentInspectOutcome::LiveConnectionActive),
-        TryOpenLock::Locked(f) => f,
-        TryOpenLock::Missing => {
-            return Err(TaskCommandError::database(
-                "Database file disappeared during inspection",
-            ));
+) -> Result<PreflightStep, TaskCommandError> {
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if wal_path.exists() || journal_path.exists() {
+                if path.exists() {
+                    // Another concurrent opener just created the main file and sidecar.
+                    return Ok(PreflightStep::RetryContention);
+                }
+                return Err(TaskCommandError::database(
+                    "Orphaned WAL or journal sidecar exists without main database file",
+                ));
+            }
+            return Ok(PreflightStep::Done);
+        }
+        Err(e) => {
+            return Err(TaskCommandError::database(format!(
+                "Failed to inspect database path: {e}"
+            )));
         }
     };
-    let mut wal_file = match try_lock_readonly(wal_path)? {
-        TryOpenLock::Busy => return Ok(QuiescentInspectOutcome::LiveConnectionActive),
-        TryOpenLock::Locked(f) => Some(f),
-        TryOpenLock::Missing => None,
+    if !meta.is_file() {
+        return Err(TaskCommandError::database(
+            "Database path is not a regular file",
+        ));
+    }
+
+    // Probe `-shm` BEFORE touching/locking the main DB file: in WAL mode SQLite coordinates
+    // writes and checkpoints through `-shm` locks rather than main-DB locks, so we never place
+    // an OS lock on the main DB while a live WAL connection holds `-shm`.
+    let shm_guard = if shm_path.exists() {
+        match probe_shm_state(shm_path)? {
+            ShmProbe::Quiescent(f) => Some(f),
+            ShmProbe::Missing => None,
+            ShmProbe::TransientTransition => return Ok(PreflightStep::RetryContention),
+            ShmProbe::LiveBusy => {
+                return match validate_readonly_snapshot(path)? {
+                    ReadOnlySnapshotOutcome::Validated => Ok(PreflightStep::Done),
+                    ReadOnlySnapshotOutcome::NeedsQuiescentRecovery => {
+                        Ok(PreflightStep::RetryContention)
+                    }
+                };
+            }
+        }
+    } else {
+        None
     };
-    let mut journal_file = match try_lock_readonly(journal_path)? {
-        TryOpenLock::Busy => return Ok(QuiescentInspectOutcome::LiveConnectionActive),
-        TryOpenLock::Locked(f) => Some(f),
-        TryOpenLock::Missing => None,
+
+    // No live WAL connection owns `-shm` (either we hold its exclusive lock or `-shm` is absent).
+    // Acquire a shared read lock on the main DB so concurrent readers/header checks never block
+    // each other with Windows error 33 while exclusive DELETE-mode writers are still detected.
+    let mut db_file = match try_lock_shared_readonly(path, false)? {
+        SharedLockResult::Locked(f) => f,
+        SharedLockResult::Busy | SharedLockResult::Missing => {
+            return Ok(PreflightStep::RetryContention);
+        }
     };
-    // If a live WAL connection created `-shm` while we were locking the other files, defer to
-    // SQLite's coordinated read-only snapshot rather than staging a potentially mixed copy.
-    if !had_shm && shm_path.exists() {
-        return Ok(QuiescentInspectOutcome::LiveConnectionActive);
+
+    let has_wal = wal_path.exists();
+    let has_journal = journal_path.exists();
+    let has_sidecars = has_wal || has_journal;
+
+    if !verify_sqlite_header(&mut db_file, has_sidecars)? {
+        return Ok(PreflightStep::Done);
+    }
+
+    // Fast path: clean database with no WAL/SHM/journal sidecars validates directly via SQLite's
+    // coordinated read-only DEFERRED snapshot without copying files.
+    if shm_guard.is_none() && !has_wal && !has_journal && !shm_path.exists() {
+        drop(db_file);
+        return match validate_readonly_snapshot(path)? {
+            ReadOnlySnapshotOutcome::Validated => Ok(PreflightStep::Done),
+            ReadOnlySnapshotOutcome::NeedsQuiescentRecovery => Ok(PreflightStep::RetryContention),
+        };
+    }
+
+    // Quiescent sidecar path: lock `-wal` / `-journal` shared alongside `db_file` so no writer
+    // can modify or checkpoint them while we copy through our locked handles into a temp dir.
+    let mut wal_file = match try_lock_shared_readonly(wal_path, true)? {
+        SharedLockResult::Locked(f) => Some(f),
+        SharedLockResult::Busy => return Ok(PreflightStep::RetryContention),
+        SharedLockResult::Missing => None,
+    };
+    let mut journal_file = match try_lock_shared_readonly(journal_path, true)? {
+        SharedLockResult::Locked(f) => Some(f),
+        SharedLockResult::Busy => return Ok(PreflightStep::RetryContention),
+        SharedLockResult::Missing => None,
+    };
+    // If a live WAL connection created `-shm` while we were taking shared sidecar locks, re-probe.
+    if shm_guard.is_none() && shm_path.exists() {
+        return Ok(PreflightStep::RetryContention);
     }
 
     let inspect_dir = tempfile::tempdir().map_err(|e| {
@@ -336,21 +509,23 @@ fn inspect_locked_quiescent_copy(
     let mut inspect_conn = Connection::open(&staged_db)
         .map_err(|e| TaskCommandError::database(format!("Database unreadable or corrupt: {e}")))?;
     inspect_conn
-        .busy_timeout(Duration::from_secs(5))
+        .busy_timeout(PREFLIGHT_TIMEOUT)
         .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
     let tx = inspect_conn
         .transaction_with_behavior(TransactionBehavior::Deferred)
         .map_err(|e| TaskCommandError::database(format!("Database unreadable or corrupt: {e}")))?;
     validate_existing_schema_or_empty(&tx)?;
-    Ok(QuiescentInspectOutcome::Validated)
+    Ok(PreflightStep::Done)
 }
 
-/// Validates any existing database file (including live WAL writers, interrupted WAL sidecars,
-/// and hot rollback journals) without mutating rejected files:
-/// - When a live SQLite connection holds locks (e.g. active writer/checkpoint), validates directly
-///   through a coordinated `SQLITE_OPEN_READ_ONLY` `BEGIN DEFERRED` MVCC snapshot.
-/// - When sidecars exist with no live connection (interrupted WAL or hot journal), copies bytes
-///   under exclusive read-only OS file locks into a disposable temp directory for inspection.
+/// Validates any existing database file (clean, active WAL, interrupted WAL, or hot rollback
+/// journal) within a single bounded 5-second coordination window (matching SQLite `busy_timeout`):
+/// - Never takes an exclusive lock on main DB / `-wal` / `-journal` (only shared read locks), so
+///   concurrent openers and header checks never self-block with Windows lock violation (error 33).
+/// - Uses SQLite's native `SQLITE_OPEN_READ_ONLY` `BEGIN DEFERRED` MVCC snapshot whenever a live
+///   connection is active or no sidecars exist.
+/// - Stages a locked read-only copy into a disposable temp dir only when sidecars are proven
+///   quiescent, guaranteeing zero byte mutation on rejected invalid databases.
 fn preflight_existing_database(path: &Path) -> Result<(), TaskCommandError> {
     if path == Path::new(":memory:") {
         return Ok(());
@@ -358,71 +533,21 @@ fn preflight_existing_database(path: &Path) -> Result<(), TaskCommandError> {
     let wal_path = sidecar_path(path, "-wal");
     let shm_path = sidecar_path(path, "-shm");
     let journal_path = sidecar_path(path, "-journal");
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if wal_path.exists() || journal_path.exists() {
-                return Err(TaskCommandError::database(
-                    "Orphaned WAL or journal sidecar exists without main database file",
-                ));
-            }
-            return Ok(());
-        }
-        Err(e) => {
-            return Err(TaskCommandError::database(format!(
-                "Failed to inspect database path: {e}"
-            )));
-        }
-    };
-    if !meta.is_file() {
-        return Err(TaskCommandError::database(
-            "Database path is not a regular file",
-        ));
-    }
-    if meta.len() == 0 && !wal_path.exists() && !journal_path.exists() {
-        return Ok(());
-    }
+    let deadline = Instant::now() + PREFLIGHT_TIMEOUT;
 
-    // Check SQLite magic header with a pure read-only OS handle first.
-    {
-        let mut header = [0u8; 16];
-        let mut file = File::open(path).map_err(|e| {
-            TaskCommandError::database(format!("Failed to open database file: {e}"))
-        })?;
-        let n = file.read(&mut header).map_err(|e| {
-            TaskCommandError::database(format!("Failed to read database header: {e}"))
-        })?;
-        if n < 16 || &header != b"SQLite format 3\0" {
-            return Err(TaskCommandError::database(
-                "Database unreadable or corrupt: invalid SQLite header",
-            ));
-        }
-    }
-
-    // Fast path: clean database with no WAL/SHM/journal sidecars uses SQLite's read-only snapshot.
-    if !wal_path.exists() && !shm_path.exists() && !journal_path.exists() {
-        if let ReadOnlySnapshotOutcome::Validated = validate_readonly_snapshot(path)? {
-            return Ok(());
-        }
-    }
-
-    // Bounded state-transition loop (max 3 transitions) handles a live writer opening or closing
-    // between lock-probing and read-only snapshot acquisition without hiding torn copies.
-    for _ in 0..3 {
-        match inspect_locked_quiescent_copy(path, &wal_path, &shm_path, &journal_path)? {
-            QuiescentInspectOutcome::Validated => return Ok(()),
-            QuiescentInspectOutcome::LiveConnectionActive => {
-                match validate_readonly_snapshot(path)? {
-                    ReadOnlySnapshotOutcome::Validated => return Ok(()),
-                    ReadOnlySnapshotOutcome::NeedsQuiescentRecovery => continue,
+    loop {
+        match run_preflight_step(path, &wal_path, &shm_path, &journal_path)? {
+            PreflightStep::Done => return Ok(()),
+            PreflightStep::RetryContention => {
+                if Instant::now() >= deadline {
+                    return Err(TaskCommandError::database(
+                        "Database remained locked during schema preflight; please retry",
+                    ));
                 }
+                std::thread::sleep(PREFLIGHT_RETRY_DELAY);
             }
         }
     }
-
-    Err(TaskCommandError::database(
-        "Database remained busy during schema preflight; please retry",
-    ))
 }
 
 fn verify_v1_schema_raw(connection: &Connection) -> Result<(), RawValidateError> {
@@ -529,8 +654,15 @@ fn verify_v1_structure(connection: &Connection) -> Result<(), TaskCommandError> 
 
 impl Database {
     pub fn open_for_tasks(path: &Path) -> Result<Self, TaskCommandError> {
-        // Validate existing files (and any uncheckpointed WAL/journal sidecars) on a disposable
-        // staged copy first so rejected databases are never opened read-write or checkpointed.
+        // Serialize concurrent same-process opens for the same path during preflight/init only
+        // (released before returning so independent connections still execute CRUD concurrently).
+        let open_gate = (path != Path::new(":memory:")).then(|| open_gate_for(path));
+        let _open_guard = open_gate
+            .as_ref()
+            .map(|gate| gate.lock().unwrap_or_else(|e| e.into_inner()));
+
+        // Validate existing files (and any uncheckpointed WAL/journal sidecars) before read-write
+        // open so rejected databases are never checkpointed or mutated.
         preflight_existing_database(path)?;
 
         let mut connection = Connection::open(path)
