@@ -1,0 +1,49 @@
+[
+  {
+    "name": "date-only leap day in an early year",
+    "input": { "dueKind": "date", "originalDueDate": "0096-02-29", "dueTimezone": "Asia/Hong_Kong" },
+    "expected": { "dueKind": "date", "originalDueDate": "0096-02-29", "originalDueAt": null, "dueTimezone": "Asia/Hong_Kong" }
+  },
+  {
+    "name": "lowest supported UTC year",
+    "input": { "dueKind": "instant", "originalDueAt": "0001-01-01T00:00:00Z" },
+    "expected": { "dueKind": "instant", "originalDueDate": null, "originalDueAt": "0001-01-01T00:00:00.000Z", "dueTimezone": null }
+  },
+  {
+    "name": "highest supported UTC year",
+    "input": { "dueKind": "instant", "originalDueAt": "9999-12-31T23:59:59.999999999Z" },
+    "expected": { "dueKind": "instant", "originalDueDate": null, "originalDueAt": "9999-12-31T23:59:59.999Z", "dueTimezone": null }
+  },
+  {
+    "name": "offset and sub-millisecond fraction",
+    "input": { "dueKind": "instant", "originalDueAt": "2026-12-31T09:00:00.1234+08:00", "dueTimezone": "asia/hong_kong" },
+    "expected": { "dueKind": "instant", "originalDueDate": null, "originalDueAt": "2026-12-31T01:00:00.123Z", "dueTimezone": "asia/hong_kong" }
+  },
+  {
+    "name": "negative-offset IANA name",
+    "input": { "dueKind": "date", "originalDueDate": "2026-12-31", "dueTimezone": "Etc/GMT-5" },
+    "expected": { "dueKind": "date", "originalDueDate": "2026-12-31", "originalDueAt": null, "dueTimezone": "Etc/GMT-5" }
+  },
+  {
+    "name": "backward IANA link",
+    "input": { "dueKind": "date", "originalDueDate": "2026-12-31", "dueTimezone": "US/Eastern" },
+    "expected": { "dueKind": "date", "originalDueDate": "2026-12-31", "originalDueAt": null, "dueTimezone": "US/Eastern" }
+  },
+  { "name": "year zero", "input": { "dueKind": "date", "originalDueDate": "0000-02-28" }, "expected": null },
+  { "name": "invalid leap day", "input": { "dueKind": "date", "originalDueDate": "0099-02-29" }, "expected": null },
+  { "name": "invalid century leap day", "input": { "dueKind": "date", "originalDueDate": "1900-02-29" }, "expected": null },
+  { "name": "UTC underflow", "input": { "dueKind": "instant", "originalDueAt": "0001-01-01T00:00:00+01:00" }, "expected": null },
+  { "name": "UTC overflow", "input": { "dueKind": "instant", "originalDueAt": "9999-12-31T23:59:59-01:00" }, "expected": null },
+  { "name": "leap second", "input": { "dueKind": "instant", "originalDueAt": "2016-12-31T23:59:60Z" }, "expected": null },
+  { "name": "bare date", "input": { "dueKind": "instant", "originalDueAt": "2026-12-31" }, "expected": null },
+  { "name": "invalid day", "input": { "dueKind": "instant", "originalDueAt": "2026-02-31T00:00:00Z" }, "expected": null },
+  { "name": "lowercase separators", "input": { "dueKind": "instant", "originalDueAt": "2026-12-31t01:02:03z" }, "expected": null },
+  { "name": "space separator", "input": { "dueKind": "instant", "originalDueAt": "2026-12-31 01:02:03Z" }, "expected": null },
+  { "name": "long fraction", "input": { "dueKind": "instant", "originalDueAt": "2026-12-31T05:00:00.1234567891Z" }, "expected": null },
+  { "name": "empty fraction", "input": { "dueKind": "instant", "originalDueAt": "2026-12-31T05:00:00.Z" }, "expected": null },
+  { "name": "invalid offset", "input": { "dueKind": "instant", "originalDueAt": "2026-12-31T05:00:00+24:00" }, "expected": null },
+  { "name": "trailing newline", "input": { "dueKind": "instant", "originalDueAt": "2026-12-31T05:00:00Z\n" }, "expected": null },
+  { "name": "unknown IANA-shaped name", "input": { "dueKind": "date", "originalDueDate": "2026-12-31", "dueTimezone": "Not/A_Zone" }, "expected": null },
+  { "name": "path traversal", "input": { "dueKind": "date", "originalDueDate": "2026-12-31", "dueTimezone": "../../../etc/passwd" }, "expected": null },
+  { "name": "bare offset timezone", "input": { "dueKind": "date", "originalDueDate": "2026-12-31", "dueTimezone": "+08:00" }, "expected": null }
+]

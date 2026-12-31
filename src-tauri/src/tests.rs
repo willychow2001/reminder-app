@@ -2,7 +2,7 @@ use tauri::{
     ipc::{CallbackFn, InvokeBody},
     test::{get_ipc_response, mock_builder, INVOKE_KEY},
     webview::InvokeRequest,
-    WebviewWindowBuilder,
+    Manager, WebviewWindowBuilder,
 };
 
 fn request(command: &str, origin: &str) -> InvokeRequest {
@@ -37,6 +37,7 @@ fn native_ipc_enforces_generated_capabilities() {
                 super::database::Database::open_for_tasks(&dir.path().join("ipc-tasks.db"))
                     .unwrap(),
             )),
+            sticky: super::sticky::StickyState::default(),
             history: Default::default(),
         })
         .invoke_handler(tauri::generate_handler![
@@ -46,10 +47,18 @@ fn native_ipc_enforces_generated_capabilities() {
             super::send_test_toast,
             super::get_toast_status,
             super::list_tasks,
+            super::get_task,
             super::create_task,
             super::update_task,
             super::delete_task,
-            super::set_task_completed
+            super::set_task_completed,
+            super::open_sticky_note,
+            super::get_open_sticky_notes,
+            super::get_sticky_context,
+            super::start_sticky_drag,
+            super::set_sticky_dirty,
+            super::close_sticky_note,
+            super::focus_main_window
         ])
         .build(tauri::generate_context!())
         .unwrap();
@@ -357,4 +366,132 @@ fn native_ipc_enforces_generated_capabilities() {
             "unknown field must be rejected for {cmd}"
         );
     }
+
+    // M2.1 sticky-note capability isolation: sticky-* gets single-task CRUD & sticky controls,
+    // but must be denied list_tasks, diagnostics, probes, and get_open_sticky_notes.
+    let sticky_id = uuid::Uuid::new_v4().to_string();
+    let sticky_label = format!("sticky-new-{sticky_id}");
+    app.state::<super::NativeState>()
+        .sticky
+        .reserve_window_for_test(sticky_label.clone(), None)
+        .unwrap();
+    let sticky = WebviewWindowBuilder::new(&app, &sticky_label, Default::default())
+        .build()
+        .unwrap();
+
+    for forbidden_on_sticky in [
+        "get_shell_status",
+        "run_sqlite_probe",
+        "run_backup_probe",
+        "send_test_toast",
+        "get_toast_status",
+        "list_tasks",
+        "get_open_sticky_notes",
+    ] {
+        assert!(
+            get_ipc_response(&sticky, request(forbidden_on_sticky, "http://tauri.localhost"))
+                .is_err(),
+            "sticky window must be denied {forbidden_on_sticky}"
+        );
+    }
+    for forbidden_on_main in [
+        "get_sticky_context",
+        "start_sticky_drag",
+        "set_sticky_dirty",
+        "close_sticky_note",
+        "focus_main_window",
+    ] {
+        assert!(
+            get_ipc_response(&main, request(forbidden_on_main, "http://tauri.localhost")).is_err(),
+            "main window must be denied {forbidden_on_main}"
+        );
+    }
+    for forbidden_on_other in [
+        "get_task",
+        "open_sticky_note",
+        "get_open_sticky_notes",
+        "get_sticky_context",
+        "start_sticky_drag",
+        "set_sticky_dirty",
+        "close_sticky_note",
+        "focus_main_window",
+    ] {
+        assert!(
+            get_ipc_response(&other, request(forbidden_on_other, "http://tauri.localhost")).is_err(),
+            "other window must be denied {forbidden_on_other}"
+        );
+    }
+
+    let ctx = get_ipc_response(&sticky, request("get_sticky_context", "http://tauri.localhost"))
+        .expect("sticky window should read its context")
+        .deserialize::<serde_json::Value>()
+        .unwrap();
+    assert_eq!(ctx["label"], sticky_label);
+    assert!(ctx["taskId"].is_null());
+    assert!(ctx["task"].is_null());
+
+    // Creating a task from a sticky-new-* composer binds that window to the created task.
+    let sticky_created = get_ipc_response(
+        &sticky,
+        json_request(
+            "create_task",
+            "http://tauri.localhost",
+            serde_json::json!({ "request": { "title": "便利貼測試", "notes": "第一行" } }),
+        ),
+    )
+    .expect("sticky composer should create a task")
+    .deserialize::<serde_json::Value>()
+    .unwrap();
+    let sticky_task_id = sticky_created["id"].as_str().unwrap().to_owned();
+
+    let open_list = get_ipc_response(
+        &main,
+        request("get_open_sticky_notes", "http://tauri.localhost"),
+    )
+    .expect("main should list open sticky task ids")
+    .deserialize::<serde_json::Value>()
+    .unwrap();
+    assert_eq!(open_list["totalOpen"], 1);
+    assert_eq!(open_list["openTaskIds"][0], sticky_task_id);
+
+    let fetched = get_ipc_response(
+        &sticky,
+        json_request(
+            "get_task",
+            "http://tauri.localhost",
+            serde_json::json!({ "request": { "id": sticky_task_id } }),
+        ),
+    )
+    .expect("sticky should read its task")
+    .deserialize::<serde_json::Value>()
+    .unwrap();
+    assert_eq!(fetched["title"], "便利貼測試");
+
+    // External origin on sticky window must be denied.
+    assert!(get_ipc_response(
+        &sticky,
+        request("get_sticky_context", "https://example.invalid")
+    )
+    .is_err());
+
+    // set_sticky_dirty allowed on sticky window, rejects unknown fields.
+    get_ipc_response(
+        &sticky,
+        json_request(
+            "set_sticky_dirty",
+            "http://tauri.localhost",
+            serde_json::json!({ "request": { "dirty": true } }),
+        ),
+    )
+    .expect("sticky window should report dirty flag");
+    assert!(app.state::<super::NativeState>().sticky.is_dirty(&sticky_label));
+    assert!(get_ipc_response(
+        &sticky,
+        json_request(
+            "set_sticky_dirty",
+            "http://tauri.localhost",
+            serde_json::json!({ "request": { "dirty": false, "extra": 1 } }),
+        ),
+    )
+    .is_err());
 }

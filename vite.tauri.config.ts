@@ -12,5 +12,11 @@ export default defineConfig({
     outDir: `${projectRoot}/dist/tauri-renderer`,
     emptyOutDir: true,
     target: 'esnext',
+    rollupOptions: {
+      input: {
+        main: fileURLToPath(new URL('./tauri-shell/index.html', import.meta.url)),
+        sticky: fileURLToPath(new URL('./tauri-shell/sticky.html', import.meta.url)),
+      },
+    },
   },
 });

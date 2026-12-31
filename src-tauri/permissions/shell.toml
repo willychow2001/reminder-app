@@ -12,3 +12,13 @@ commands.allow = ["run_sqlite_probe", "run_backup_probe", "send_test_toast", "ge
 identifier = "allow-task-crud"
 description = "Restricted M1.1 task list, create, edit, delete and completion commands; no arbitrary SQL or filesystem paths."
 commands.allow = ["list_tasks", "create_task", "update_task", "delete_task", "set_task_completed"]
+
+[[permission]]
+identifier = "allow-sticky-launch"
+description = "Launch/focus desktop sticky note windows and read open task IDs from the main window."
+commands.allow = ["open_sticky_note", "get_open_sticky_notes"]
+
+[[permission]]
+identifier = "allow-sticky-note"
+description = "Restricted M2.1 sticky-note commands for single-task read/edit/complete/delete/create, drag, close, open another note, and focus main."
+commands.allow = ["get_task", "create_task", "update_task", "delete_task", "set_task_completed", "get_sticky_context", "open_sticky_note", "start_sticky_drag", "set_sticky_dirty", "close_sticky_note", "focus_main_window"]

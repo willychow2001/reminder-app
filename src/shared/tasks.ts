@@ -1,4 +1,5 @@
-import type { TaskStatus } from './types';
+import type { DueKind, TaskStatus } from './types';
+import { isIanaTimeZone, isValidCalendarDate } from './due';
 
 export const TASK_SCHEMA_VERSION = 1 as const;
 export const TASK_TITLE_MAX_CHARS = 200 as const;
@@ -17,6 +18,22 @@ export const TAURI_TASK_COMMANDS = {
   setCompleted: 'set_task_completed',
 } as const;
 
+export const TAURI_STICKY_COMMANDS = {
+  getTask: 'get_task',
+  openSticky: 'open_sticky_note',
+  getOpenStickies: 'get_open_sticky_notes',
+  getContext: 'get_sticky_context',
+  startDrag: 'start_sticky_drag',
+  setDirty: 'set_sticky_dirty',
+  closeSticky: 'close_sticky_note',
+  focusMain: 'focus_main_window',
+} as const;
+
+export const TASKS_CHANGED_EVENT = 'tasks://changed' as const;
+export const STICKY_CHANGED_EVENT = 'sticky://changed' as const;
+export const STICKY_CLOSE_REQUESTED_EVENT = 'sticky://close-requested' as const;
+export const STICKY_MAIN_CLOSE_BLOCKED_EVENT = 'sticky://main-close-blocked' as const;
+
 export type TaskListFilter = 'all' | 'open' | 'completed';
 
 export type TaskErrorCode =
@@ -34,6 +51,13 @@ export interface TaskCommandErrorPayload {
   field?: string;
 }
 
+export interface TaskDueInput {
+  dueKind: DueKind;
+  originalDueDate?: string | null;
+  originalDueAt?: string | null;
+  dueTimezone?: string | null;
+}
+
 export interface TaskItem {
   id: string;
   title: string;
@@ -43,6 +67,13 @@ export interface TaskItem {
   completedAt: string | null;
   createdAt: string;
   updatedAt: string;
+  dueKind: DueKind;
+  originalDueDate: string | null;
+  originalDueAt: string | null;
+  dueTimezone: string | null;
+  /** Native snapshot order within the running Tauri database session. */
+  snapshotSequence?: number;
+  dueNeedsReview?: boolean;
 }
 
 export interface ListTasksRequest {
@@ -69,17 +100,27 @@ export interface ListTasksResponse {
 export interface CreateTaskRequest {
   title: string;
   notes?: string;
+  due?: TaskDueInput;
 }
 
 export interface ValidatedCreateTaskRequest {
   title: string;
   notes: string;
+  due?: ValidatedTaskDueInput;
+}
+
+export interface ValidatedTaskDueInput {
+  dueKind: DueKind;
+  originalDueDate: string | null;
+  originalDueAt: string | null;
+  dueTimezone: string | null;
 }
 
 export interface UpdateTaskRequest {
   id: string;
   title?: string;
   notes?: string;
+  due?: TaskDueInput;
 }
 
 export interface DeleteTaskRequest {
@@ -98,12 +139,59 @@ export interface SetTaskCompletedRequest {
   completed: boolean;
 }
 
+export interface GetTaskRequest {
+  id: string;
+}
+
+export interface OpenStickyNoteRequest {
+  taskId?: string;
+}
+
+export interface OpenStickyNoteResult {
+  label: string;
+  taskId: string | null;
+  focusedExisting: boolean;
+}
+
+export interface OpenStickyNotesResponse {
+  openTaskIds: string[];
+  totalOpen: number;
+}
+
+export interface StickyContext {
+  label: string;
+  taskId: string | null;
+  task: TaskItem | null;
+}
+
+export interface TasksChangedEvent {
+  reason: 'created' | 'updated' | 'deleted' | 'completed';
+  taskId: string;
+}
+
+export interface StickyChangedEvent {
+  openTaskIds: string[];
+  totalOpen: number;
+}
+
+export interface SetStickyDirtyRequest {
+  dirty: boolean;
+}
+
+export interface MainCloseBlockedEvent {
+  dirtyCount: number;
+}
+
 const CANONICAL_UUID_V4_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 // Explicit shared trim set matching Rust: Unicode White_Space (25 code points) union U+FEFF (BOM).
 const TASK_TITLE_EDGE_TRIM_RE =
   /^[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]+|[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF]+$/g;
 const VALID_TASK_STATUSES = new Set<TaskStatus>(['open', 'done', 'dropped']);
+const VALID_DUE_KINDS = new Set<DueKind>(['none', 'date', 'instant']);
+const ISO_DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const STRICT_RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/;
 const VALID_LIST_FILTERS = new Set<TaskListFilter>(['all', 'open', 'completed']);
 const VALID_ERROR_CODES = new Set<TaskErrorCode>([
   'VALIDATION_ERROR',
@@ -255,6 +343,122 @@ export function validateTaskNotes(notes: unknown): string {
   return normalized;
 }
 
+function isValidIsoDateOnly(value: string): boolean {
+  return value.length === 10 && ISO_DATE_ONLY_RE.test(value) &&
+    isValidCalendarDate(Number(value.slice(0, 4)), Number(value.slice(5, 7)), Number(value.slice(8)));
+}
+
+function parseStrictRfc3339Instant(value: string): string | null {
+  const match = STRICT_RFC3339_RE.exec(value);
+  if (!match || match[0] !== value) return null;
+  const datePart = `${match[1]}-${match[2]}-${match[3]}`;
+  if (!isValidIsoDateOnly(datePart)) return null;
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  if (match[7] !== 'Z') {
+    const offH = Number(match[9]);
+    const offM = Number(match[10]);
+    if (offH > 23 || offM > 59) return null;
+  }
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) return null;
+  const utc = new Date(ms);
+  if (utc.getUTCFullYear() < 1 || utc.getUTCFullYear() > 9999) return null;
+  return utc.toISOString();
+}
+
+function validateDueTimezone(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string' || !isIanaTimeZone(raw)) {
+    throw new TaskContractError(
+      'VALIDATION_ERROR',
+      'Due timezone must be a valid IANA timezone identifier.',
+      'due',
+    );
+  }
+  return raw;
+}
+
+export function validateTaskDueInput(input: unknown): ValidatedTaskDueInput {
+  if (!isPlainRecord(input)) {
+    throw new TaskContractError('VALIDATION_ERROR', 'Invalid task due payload.', 'due');
+  }
+  assertAllowedKeys(input, ['dueKind', 'originalDueDate', 'originalDueAt', 'dueTimezone']);
+  const { dueKind, originalDueDate, originalDueAt, dueTimezone } = input;
+  if (typeof dueKind !== 'string' || !VALID_DUE_KINDS.has(dueKind as DueKind)) {
+    throw new TaskContractError(
+      'VALIDATION_ERROR',
+      'Due kind must be "none", "date", or "instant".',
+      'due',
+    );
+  }
+  if (dueKind === 'none') {
+    if (
+      (originalDueDate !== undefined && originalDueDate !== null) ||
+      (originalDueAt !== undefined && originalDueAt !== null) ||
+      (dueTimezone !== undefined && dueTimezone !== null)
+    ) {
+      throw new TaskContractError(
+        'VALIDATION_ERROR',
+        'Cleared due date must not include date, instant, or timezone fields.',
+        'due',
+      );
+    }
+    return {
+      dueKind: 'none',
+      originalDueDate: null,
+      originalDueAt: null,
+      dueTimezone: null,
+    };
+  }
+  if (dueKind === 'date') {
+    if (typeof originalDueDate !== 'string' || !isValidIsoDateOnly(originalDueDate)) {
+      throw new TaskContractError(
+        'VALIDATION_ERROR',
+        'Due date must be a valid YYYY-MM-DD calendar date.',
+        'due',
+      );
+    }
+    if (originalDueAt !== undefined && originalDueAt !== null) {
+      throw new TaskContractError(
+        'VALIDATION_ERROR',
+        'Date-only due value cannot include an instant timestamp.',
+        'due',
+      );
+    }
+    return {
+      dueKind: 'date',
+      originalDueDate,
+      originalDueAt: null,
+      dueTimezone: validateDueTimezone(dueTimezone),
+    };
+  }
+  const normalizedInstant =
+    typeof originalDueAt === 'string' ? parseStrictRfc3339Instant(originalDueAt) : null;
+  if (!normalizedInstant) {
+    throw new TaskContractError(
+      'VALIDATION_ERROR',
+      'Due date and time must be a valid ISO-8601 timestamp.',
+      'due',
+    );
+  }
+  if (originalDueDate !== undefined && originalDueDate !== null) {
+    throw new TaskContractError(
+      'VALIDATION_ERROR',
+      'Timed due value cannot include a date-only field.',
+      'due',
+    );
+  }
+  return {
+    dueKind: 'instant',
+    originalDueDate: null,
+    originalDueAt: normalizedInstant,
+    dueTimezone: validateDueTimezone(dueTimezone),
+  };
+}
+
 export function validateListTasksRequest(input?: unknown): ValidatedListTasksRequest {
   if (input === undefined) {
     return {
@@ -327,10 +531,14 @@ export function validateCreateTaskRequest(input: unknown): ValidatedCreateTaskRe
       'Invalid create_task payload: expected plain object.',
     );
   }
-  assertAllowedKeys(input, ['title', 'notes']);
+  assertAllowedKeys(input, ['title', 'notes', 'due']);
   const title = validateTaskTitle(input.title);
   const notes = input.notes === undefined ? '' : validateTaskNotes(input.notes);
-  return { title, notes };
+  const result: ValidatedCreateTaskRequest = { title, notes };
+  if (input.due !== undefined) {
+    result.due = validateTaskDueInput(input.due);
+  }
+  return result;
 }
 
 export function validateUpdateTaskRequest(input: unknown): UpdateTaskRequest {
@@ -340,7 +548,7 @@ export function validateUpdateTaskRequest(input: unknown): UpdateTaskRequest {
       'Invalid update_task payload: expected plain object.',
     );
   }
-  assertAllowedKeys(input, ['id', 'title', 'notes']);
+  assertAllowedKeys(input, ['id', 'title', 'notes', 'due']);
   const id = validateTaskId(input.id);
 
   const result: UpdateTaskRequest = { id };
@@ -350,10 +558,13 @@ export function validateUpdateTaskRequest(input: unknown): UpdateTaskRequest {
   if (input.notes !== undefined) {
     result.notes = validateTaskNotes(input.notes);
   }
-  if (result.title === undefined && result.notes === undefined) {
+  if (input.due !== undefined) {
+    result.due = validateTaskDueInput(input.due);
+  }
+  if (result.title === undefined && result.notes === undefined && result.due === undefined) {
     throw new TaskContractError(
       'VALIDATION_ERROR',
-      'Task update requires at least one of title or notes.',
+      'Task update requires at least one of title, notes, or due.',
     );
   }
   return result;
@@ -368,6 +579,34 @@ export function validateDeleteTaskRequest(input: unknown): DeleteTaskRequest {
   }
   assertAllowedKeys(input, ['id']);
   return { id: validateTaskId(input.id) };
+}
+
+export function validateGetTaskRequest(input: unknown): GetTaskRequest {
+  if (!isPlainRecord(input)) {
+    throw new TaskContractError(
+      'VALIDATION_ERROR',
+      'Invalid get_task payload: expected plain object.',
+    );
+  }
+  assertAllowedKeys(input, ['id']);
+  return { id: validateTaskId(input.id) };
+}
+
+export function validateOpenStickyNoteRequest(input?: unknown): OpenStickyNoteRequest {
+  if (input === undefined) {
+    return {};
+  }
+  if (!isPlainRecord(input)) {
+    throw new TaskContractError(
+      'VALIDATION_ERROR',
+      'Invalid open_sticky_note payload: expected plain object.',
+    );
+  }
+  assertAllowedKeys(input, ['taskId']);
+  if (input.taskId === undefined) {
+    return {};
+  }
+  return { taskId: validateTaskId(input.taskId) };
 }
 
 export function validateSetTaskCompletedRequest(input: unknown): SetTaskCompletedRequest {
@@ -393,11 +632,59 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
+export function validateSetStickyDirtyRequest(input: unknown): SetStickyDirtyRequest {
+  if (!isPlainRecord(input)) {
+    throw new TaskContractError(
+      'VALIDATION_ERROR',
+      'Invalid set_sticky_dirty payload: expected plain object.',
+    );
+  }
+  assertAllowedKeys(input, ['dirty']);
+  if (typeof input.dirty !== 'boolean') {
+    throw new TaskContractError(
+      'VALIDATION_ERROR',
+      'Sticky dirty flag must be a boolean.',
+      'dirty',
+    );
+  }
+  return { dirty: input.dirty };
+}
+
 export function parseTaskItem(value: unknown): TaskItem {
   if (!isPlainRecord(value)) {
     throw new TaskContractError('DATABASE_ERROR', 'Invalid task item response.');
   }
-  const { id, title, notes, status, completed, completedAt, createdAt, updatedAt } = value;
+  const {
+    id,
+    title,
+    notes,
+    status,
+    completed,
+    completedAt,
+    createdAt,
+    updatedAt,
+    dueKind,
+    originalDueDate,
+    originalDueAt,
+    dueTimezone,
+    snapshotSequence,
+    dueNeedsReview,
+  } = value;
+  const dueTimezoneValid = dueTimezone === null ||
+    (dueKind !== 'none' && typeof dueTimezone === 'string' && isIanaTimeZone(dueTimezone));
+  const dueValid =
+    typeof dueKind === 'string' &&
+    VALID_DUE_KINDS.has(dueKind as DueKind) &&
+    dueTimezoneValid &&
+    ((dueKind === 'none' && originalDueDate === null && originalDueAt === null) ||
+      (dueKind === 'date' &&
+        typeof originalDueDate === 'string' &&
+        isValidIsoDateOnly(originalDueDate) &&
+        originalDueAt === null) ||
+      (dueKind === 'instant' &&
+        typeof originalDueAt === 'string' &&
+        parseStrictRfc3339Instant(originalDueAt) !== null &&
+        originalDueDate === null));
   if (
     !isNonEmptyString(id) ||
     typeof title !== 'string' ||
@@ -408,7 +695,11 @@ export function parseTaskItem(value: unknown): TaskItem {
     completed !== (status === 'done') ||
     !(completedAt === null || isNonEmptyString(completedAt)) ||
     !isNonEmptyString(createdAt) ||
-    !isNonEmptyString(updatedAt)
+    !isNonEmptyString(updatedAt) ||
+    (snapshotSequence !== undefined &&
+      (typeof snapshotSequence !== 'number' || !Number.isSafeInteger(snapshotSequence) || snapshotSequence < 1)) ||
+    (dueNeedsReview !== undefined && typeof dueNeedsReview !== 'boolean') ||
+    !dueValid
   ) {
     throw new TaskContractError('DATABASE_ERROR', 'Malformed task item response.');
   }
@@ -421,6 +712,12 @@ export function parseTaskItem(value: unknown): TaskItem {
     completedAt,
     createdAt,
     updatedAt,
+    dueKind: dueKind as DueKind,
+    originalDueDate: originalDueDate as string | null,
+    originalDueAt: originalDueAt as string | null,
+    dueTimezone: dueTimezone as string | null,
+    ...(snapshotSequence === undefined ? {} : { snapshotSequence }),
+    ...(dueNeedsReview === undefined ? {} : { dueNeedsReview }),
   };
 }
 
@@ -473,6 +770,53 @@ export function parseDeleteTaskResult(value: unknown): DeleteTaskResult {
     throw new TaskContractError('DATABASE_ERROR', 'Malformed delete_task response.');
   }
   return { id, deleted, alreadyDeleted, deletedAt };
+}
+
+export function parseOpenStickyNoteResult(value: unknown): OpenStickyNoteResult {
+  if (!isPlainRecord(value)) {
+    throw new TaskContractError('DATABASE_ERROR', 'Invalid open_sticky_note response.');
+  }
+  const { label, taskId, focusedExisting } = value;
+  if (
+    !isNonEmptyString(label) ||
+    !(taskId === null || isNonEmptyString(taskId)) ||
+    typeof focusedExisting !== 'boolean'
+  ) {
+    throw new TaskContractError('DATABASE_ERROR', 'Malformed open_sticky_note response.');
+  }
+  return { label, taskId, focusedExisting };
+}
+
+export function parseOpenStickyNotesResponse(value: unknown): OpenStickyNotesResponse {
+  if (!isPlainRecord(value)) {
+    throw new TaskContractError('DATABASE_ERROR', 'Invalid get_open_sticky_notes response.');
+  }
+  const { openTaskIds, totalOpen } = value;
+  if (
+    !Array.isArray(openTaskIds) ||
+    !openTaskIds.every(isNonEmptyString) ||
+    typeof totalOpen !== 'number' ||
+    !Number.isInteger(totalOpen) ||
+    totalOpen < 0
+  ) {
+    throw new TaskContractError('DATABASE_ERROR', 'Malformed get_open_sticky_notes response.');
+  }
+  return { openTaskIds, totalOpen };
+}
+
+export function parseStickyContext(value: unknown): StickyContext {
+  if (!isPlainRecord(value)) {
+    throw new TaskContractError('DATABASE_ERROR', 'Invalid get_sticky_context response.');
+  }
+  const { label, taskId, task } = value;
+  if (!isNonEmptyString(label) || !(taskId === null || isNonEmptyString(taskId))) {
+    throw new TaskContractError('DATABASE_ERROR', 'Malformed get_sticky_context response.');
+  }
+  return {
+    label,
+    taskId,
+    task: task === null ? null : parseTaskItem(task),
+  };
 }
 
 export function normalizeTaskCommandError(error: unknown): TaskContractError {

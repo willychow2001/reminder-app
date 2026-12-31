@@ -32,10 +32,11 @@ describe('Tauri shell boundary', () => {
     expect(html.match(/>NOT RUN<\/span>/g)).toHaveLength(4);
   });
 
-  it('grants one local main-window permission and keeps builds separate', () => {
+  it('grants separate local main and sticky-note capabilities and keeps builds separate', () => {
     const config = JSON.parse(read('src-tauri/tauri.conf.json'));
     const capability = JSON.parse(read('src-tauri/capabilities/main.json'));
-    expect(config.app.security.capabilities).toEqual(['main-shell']);
+    const stickyCapability = JSON.parse(read('src-tauri/capabilities/sticky.json'));
+    expect(config.app.security.capabilities).toEqual(['main-shell', 'sticky-note']);
     expect(config.app.withGlobalTauri).toBe(false);
     expect(config.app.windows).toHaveLength(1);
     expect(config.app.windows[0].label).toBe('main');
@@ -46,11 +47,28 @@ describe('Tauri shell boundary', () => {
       'allow-shell-status',
       'allow-phase1-probes',
       'allow-task-crud',
+      'allow-sticky-launch',
+      'core:event:allow-listen',
+      'core:event:allow-unlisten',
+    ]);
+    expect(stickyCapability.windows).toEqual(['sticky-*']);
+    expect(stickyCapability.local).toBe(true);
+    expect(stickyCapability.remote).toBeUndefined();
+    expect(stickyCapability.permissions).toEqual([
+      'allow-sticky-note',
+      'core:event:allow-listen',
+      'core:event:allow-unlisten',
     ]);
     const shellToml = read('src-tauri/permissions/shell.toml');
     expect(shellToml).toContain('commands.allow = ["get_shell_status"]');
     expect(shellToml).toContain(
       'commands.allow = ["list_tasks", "create_task", "update_task", "delete_task", "set_task_completed"]',
+    );
+    expect(shellToml).toContain(
+      'commands.allow = ["open_sticky_note", "get_open_sticky_notes"]',
+    );
+    expect(shellToml).toContain(
+      'commands.allow = ["get_task", "create_task", "update_task", "delete_task", "set_task_completed", "get_sticky_context", "open_sticky_note", "start_sticky_drag", "set_sticky_dirty", "close_sticky_note", "focus_main_window"]',
     );
     expect(shellToml).not.toMatch(/fs:|sql:|shell:|http:/i);
     for (const command of [
@@ -60,10 +78,18 @@ describe('Tauri shell boundary', () => {
       'send_test_toast',
       'get_toast_status',
       'list_tasks',
+      'get_task',
       'create_task',
       'update_task',
       'delete_task',
       'set_task_completed',
+      'open_sticky_note',
+      'get_open_sticky_notes',
+      'get_sticky_context',
+      'start_sticky_drag',
+      'set_sticky_dirty',
+      'close_sticky_note',
+      'focus_main_window',
     ]) {
       expect(read('src-tauri/build.rs')).toContain(`"${command}"`);
     }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import dueFixtures from './due-contract-fixtures.json';
 import {
   countUnicodeChars,
   normalizeTaskCommandError,
@@ -16,6 +17,7 @@ import {
   validateDeleteTaskRequest,
   validateListTasksRequest,
   validateSetTaskCompletedRequest,
+  validateTaskDueInput,
   validateTaskId,
   validateTaskNotes,
   validateTaskTitle,
@@ -180,9 +182,28 @@ describe('M1.1 shared task data contract', () => {
       completedAt: null,
       createdAt: '2026-12-16T09:00:00.000Z',
       updatedAt: '2026-12-16T09:00:00.000Z',
+      dueKind: 'none' as const,
+      originalDueDate: null,
+      originalDueAt: null,
+      dueTimezone: null,
     };
     expect(parseTaskItem(validTask)).toEqual(validTask);
     expect(() => parseTaskItem({ ...validTask, completed: true })).toThrow(/Malformed task item/);
+    expect(() => parseTaskItem({ ...validTask, dueKind: 'instant', originalDueAt: null })).toThrow(
+      /Malformed task item/,
+    );
+    expect(
+      parseTaskItem({
+        ...validTask,
+        dueKind: 'instant',
+        originalDueAt: '2026-12-31T08:00:00.000Z',
+        dueTimezone: 'Asia/Taipei',
+      }),
+    ).toMatchObject({
+      dueKind: 'instant',
+      originalDueAt: '2026-12-31T08:00:00.000Z',
+      dueTimezone: 'Asia/Taipei',
+    });
 
     const validList = {
       tasks: [validTask],
@@ -225,5 +246,67 @@ describe('M1.1 shared task data contract', () => {
 
     const fromAcl = normalizeTaskCommandError('command create_task not allowed on window');
     expect(fromAcl.code).toBe('PERMISSION_DENIED');
+
+    // P2-3 strict RFC 3339 & IANA timezone parity (must reject rollover, date-only instant, and traversal tz).
+    for (const badInstant of [
+      '2026-02-31T00:00:00Z',
+      '2026-12-31',
+      '2026-12-31T09:15',
+      '2026-12-31T25:00:00Z',
+      'not-a-date',
+    ]) {
+      expect(() =>
+        validateTaskDueInput({ dueKind: 'instant', originalDueAt: badInstant }),
+      ).toThrowError(TaskContractError);
+    }
+    for (const badTz of ['../../../etc/passwd', '/UTC', 'Asia//Taipei', 'Not/A_Zone', 'UTC ']) {
+      expect(() =>
+        validateTaskDueInput({
+          dueKind: 'instant',
+          originalDueAt: '2026-12-31T10:00:00Z',
+          dueTimezone: badTz,
+        }),
+      ).toThrowError(TaskContractError);
+    }
+    expect(
+      validateTaskDueInput({
+        dueKind: 'instant',
+        originalDueAt: '2026-12-31T18:30:00+08:00',
+        dueTimezone: 'Asia/Taipei',
+      }),
+    ).toEqual({
+      dueKind: 'instant',
+      originalDueDate: null,
+      originalDueAt: '2026-12-31T10:30:00.000Z',
+      dueTimezone: 'Asia/Taipei',
+    });
+    expect(() =>
+      parseTaskItem({
+        ...validTask,
+        dueKind: 'instant',
+        originalDueAt: '2026-12-31',
+      }),
+    ).toThrow(/Malformed task item/);
+  });
+});
+describe('due wire contract shared with SQLite', () => {
+  it.each(dueFixtures)('$name', ({ input, expected }) => {
+    if (expected === null) {
+      expect(() => validateTaskDueInput(input)).toThrowError(TaskContractError);
+      return;
+    }
+    expect(validateTaskDueInput(input)).toEqual(expected);
+    expect(parseTaskItem({
+      id: VALID_ID,
+      title: 'Due fixture',
+      notes: '',
+      status: 'open',
+      completed: false,
+      completedAt: null,
+      createdAt: '2026-12-16T09:00:00.000Z',
+      updatedAt: '2026-12-16T09:00:00.000Z',
+      snapshotSequence: 1,
+      ...expected,
+    })).toMatchObject({ ...expected, snapshotSequence: 1 });
   });
 });

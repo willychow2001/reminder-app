@@ -1,0 +1,11 @@
+{
+  "identifier": "sticky-note",
+  "description": "Only bundled sticky-note windows may manage single tasks, drag/close themselves, open new notes, focus main, and listen to task/sticky change events.",
+  "local": true,
+  "windows": ["sticky-*"],
+  "permissions": [
+    "allow-sticky-note",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

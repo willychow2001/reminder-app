@@ -1,20 +1,32 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  closeTauriStickyNote,
   createTauriTask,
   deleteTauriTask,
+  focusTauriMainWindow,
+  getOpenTauriStickyNotes,
+  getTauriStickyContext,
+  getTauriTask,
   listTauriTasks,
+  openTauriStickyNote,
   readShellStatus,
   readTauriToast,
   runTauriBackupProbe,
   runTauriSqliteProbe,
   sendTauriToast,
   setTauriTaskCompleted,
+  startTauriStickyDrag,
   updateTauriTask,
 } from '../src/renderer/tauriBridge';
 import { TaskContractError } from '../src/shared/tasks';
 
-const { invoke, isTauri } = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: vi.fn() }));
+const { invoke, isTauri, listen } = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  isTauri: vi.fn(),
+  listen: vi.fn(),
+}));
 vi.mock('@tauri-apps/api/core', () => ({ invoke, isTauri }));
+vi.mock('@tauri-apps/api/event', () => ({ listen }));
 
 const validStatus = {
   protocolVersion: 1, runtime: 'tauri', appVersion: '0.1.0', platform: 'windows', arch: 'x86_64', diagnostics: 'sqlite-toast',
@@ -29,6 +41,10 @@ const validTask = {
   completedAt: null,
   createdAt: '2026-12-16T09:00:00.000Z',
   updatedAt: '2026-12-16T09:00:00.000Z',
+  dueKind: 'none' as const,
+  originalDueDate: null,
+  originalDueAt: null,
+  dueTimezone: null,
 };
 
 describe('restricted Tauri bridge', () => {
@@ -126,6 +142,36 @@ describe('restricted Tauri bridge', () => {
   it('propagates ACL/transport failures without manufacturing success', async () => {
     invoke.mockRejectedValue(new Error('command not allowed'));
     await expect(readShellStatus()).rejects.toThrow('command not allowed');
+  });
+
+  it('validates M2.1 sticky-note bridge commands and responses', async () => {
+    invoke
+      .mockResolvedValueOnce(validTask)
+      .mockResolvedValueOnce({ label: `sticky-task-${VALID_TASK_ID}`, taskId: VALID_TASK_ID, focusedExisting: false })
+      .mockResolvedValueOnce({ openTaskIds: [VALID_TASK_ID], totalOpen: 1 })
+      .mockResolvedValueOnce({ label: `sticky-task-${VALID_TASK_ID}`, taskId: VALID_TASK_ID, task: validTask })
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined)
+      .mockResolvedValueOnce(undefined);
+
+    await expect(getTauriTask({ id: VALID_TASK_ID })).resolves.toEqual(validTask);
+    await expect(openTauriStickyNote({ taskId: VALID_TASK_ID })).resolves.toMatchObject({ focusedExisting: false });
+    await expect(getOpenTauriStickyNotes()).resolves.toEqual({ openTaskIds: [VALID_TASK_ID], totalOpen: 1 });
+    await expect(getTauriStickyContext()).resolves.toMatchObject({ taskId: VALID_TASK_ID, task: validTask });
+    await expect(startTauriStickyDrag()).resolves.toBeUndefined();
+    await expect(closeTauriStickyNote()).resolves.toBeUndefined();
+    await expect(focusTauriMainWindow()).resolves.toBeUndefined();
+
+    invoke.mockClear();
+    await expect(getTauriTask({ id: 'bad-id' })).rejects.toMatchObject({ code: 'INVALID_ID' });
+    await expect(openTauriStickyNote({ taskId: 'not-uuid' })).rejects.toMatchObject({ code: 'INVALID_ID' });
+    await expect(openTauriStickyNote({ path: 'C:/secret' } as never)).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    expect(invoke).not.toHaveBeenCalled();
+
+    isTauri.mockReturnValue(false);
+    await expect(openTauriStickyNote()).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
+    await expect(getTauriStickyContext()).rejects.toMatchObject({ code: 'RUNTIME_UNAVAILABLE' });
+    expect(invoke).not.toHaveBeenCalled();
   });
 
   it.each([

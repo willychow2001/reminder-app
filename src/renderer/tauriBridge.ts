@@ -1,25 +1,46 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type { SqliteProbeResult, BackupRestoreProbeResult, ToastProbeResult } from '../shared/types';
 import { validateToastRequest, type ToastProbeRequest } from '../shared/ipc';
 import {
   normalizeTaskCommandError,
   parseDeleteTaskResult,
   parseListTasksResponse,
+  parseOpenStickyNoteResult,
+  parseOpenStickyNotesResponse,
+  parseStickyContext,
   parseTaskItem,
+  STICKY_CHANGED_EVENT,
+  STICKY_CLOSE_REQUESTED_EVENT,
+  STICKY_MAIN_CLOSE_BLOCKED_EVENT,
+  TAURI_STICKY_COMMANDS,
   TAURI_TASK_COMMANDS,
   TaskContractError,
+  TASKS_CHANGED_EVENT,
   validateCreateTaskRequest,
   validateDeleteTaskRequest,
+  validateGetTaskRequest,
   validateListTasksRequest,
+  validateOpenStickyNoteRequest,
+  validateSetStickyDirtyRequest,
   validateSetTaskCompletedRequest,
   validateUpdateTaskRequest,
   type CreateTaskRequest,
   type DeleteTaskRequest,
   type DeleteTaskResult,
+  type GetTaskRequest,
   type ListTasksRequest,
   type ListTasksResponse,
+  type MainCloseBlockedEvent,
+  type OpenStickyNoteRequest,
+  type OpenStickyNoteResult,
+  type OpenStickyNotesResponse,
+  type SetStickyDirtyRequest,
   type SetTaskCompletedRequest,
+  type StickyChangedEvent,
+  type StickyContext,
   type TaskItem,
+  type TasksChangedEvent,
   type UpdateTaskRequest,
 } from '../shared/tasks';
 
@@ -74,8 +95,10 @@ export async function readTauriToast(): Promise<TauriToastResult | null> {
 }
 
 async function invokeTaskCommand<T>(
-  command: (typeof TAURI_TASK_COMMANDS)[keyof typeof TAURI_TASK_COMMANDS],
-  prepareRequest: () => unknown,
+  command:
+    | (typeof TAURI_TASK_COMMANDS)[keyof typeof TAURI_TASK_COMMANDS]
+    | (typeof TAURI_STICKY_COMMANDS)[keyof typeof TAURI_STICKY_COMMANDS],
+  prepareRequest: (() => unknown) | null,
   parseResponse: (raw: unknown) => T,
 ): Promise<T> {
   if (!isTauri()) {
@@ -84,9 +107,11 @@ async function invokeTaskCommand<T>(
       'Tauri runtime unavailable; open the native Tauri shell.',
     );
   }
-  const request = prepareRequest();
+  const request = prepareRequest ? prepareRequest() : undefined;
   try {
-    const result: unknown = await invoke(command, { request });
+    const result: unknown = prepareRequest
+      ? await invoke(command, { request })
+      : await invoke(command);
     return parseResponse(result);
   } catch (error) {
     throw normalizeTaskCommandError(error);
@@ -131,4 +156,104 @@ export function setTauriTaskCompleted(request: SetTaskCompletedRequest): Promise
     () => validateSetTaskCompletedRequest(request),
     parseTaskItem,
   );
+}
+
+export function getTauriTask(request: GetTaskRequest): Promise<TaskItem> {
+  return invokeTaskCommand(
+    TAURI_STICKY_COMMANDS.getTask,
+    () => validateGetTaskRequest(request),
+    parseTaskItem,
+  );
+}
+
+export function openTauriStickyNote(request?: OpenStickyNoteRequest): Promise<OpenStickyNoteResult> {
+  return invokeTaskCommand(
+    TAURI_STICKY_COMMANDS.openSticky,
+    () => validateOpenStickyNoteRequest(request),
+    parseOpenStickyNoteResult,
+  );
+}
+
+export function getOpenTauriStickyNotes(): Promise<OpenStickyNotesResponse> {
+  return invokeTaskCommand(
+    TAURI_STICKY_COMMANDS.getOpenStickies,
+    null,
+    parseOpenStickyNotesResponse,
+  );
+}
+
+export function getTauriStickyContext(): Promise<StickyContext> {
+  return invokeTaskCommand(
+    TAURI_STICKY_COMMANDS.getContext,
+    null,
+    parseStickyContext,
+  );
+}
+
+export function startTauriStickyDrag(): Promise<void> {
+  return invokeTaskCommand(TAURI_STICKY_COMMANDS.startDrag, null, () => undefined);
+}
+
+export function setTauriStickyDirty(request: SetStickyDirtyRequest): Promise<void> {
+  return invokeTaskCommand(
+    TAURI_STICKY_COMMANDS.setDirty,
+    () => validateSetStickyDirtyRequest(request),
+    () => undefined,
+  );
+}
+
+export function closeTauriStickyNote(): Promise<void> {
+  return invokeTaskCommand(TAURI_STICKY_COMMANDS.closeSticky, null, () => undefined);
+}
+
+export function focusTauriMainWindow(): Promise<void> {
+  return invokeTaskCommand(TAURI_STICKY_COMMANDS.focusMain, null, () => undefined);
+}
+
+export function listenTauriTasksChanged(
+  handler: (event: TasksChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) {
+    return Promise.resolve(() => undefined);
+  }
+  return listen<TasksChangedEvent>(TASKS_CHANGED_EVENT, (ev) => {
+    if (ev.payload && typeof ev.payload.taskId === 'string') {
+      handler(ev.payload);
+    }
+  });
+}
+
+export function listenTauriStickyChanged(
+  handler: (event: StickyChangedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) {
+    return Promise.resolve(() => undefined);
+  }
+  return listen<StickyChangedEvent>(STICKY_CHANGED_EVENT, (ev) => {
+    if (ev.payload && Array.isArray(ev.payload.openTaskIds)) {
+      handler(ev.payload);
+    }
+  });
+}
+
+export function listenTauriStickyCloseRequested(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauri()) {
+    return Promise.resolve(() => undefined);
+  }
+  return listen<unknown>(STICKY_CLOSE_REQUESTED_EVENT, () => {
+    handler();
+  });
+}
+
+export function listenTauriMainCloseBlocked(
+  handler: (event: MainCloseBlockedEvent) => void,
+): Promise<UnlistenFn> {
+  if (!isTauri()) {
+    return Promise.resolve(() => undefined);
+  }
+  return listen<MainCloseBlockedEvent>(STICKY_MAIN_CLOSE_BLOCKED_EVENT, (ev) => {
+    if (ev.payload && typeof ev.payload.dirtyCount === 'number') {
+      handler(ev.payload);
+    }
+  });
 }

@@ -302,7 +302,21 @@ async function executeProbe<T>(
   }
 }
 
-export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'electron' | 'tauri'; shellNotice?: ReactNode }) {
+function Diagnostics({ children, notice }: { children: ReactNode; notice?: ReactNode }) {
+  if (!notice) return <>{children}</>;
+  return (
+    <details className="task-diagnostics">
+      <summary>Runtime diagnostics</summary>
+      <div className="app-main">{notice}{children}</div>
+    </details>
+  );
+}
+
+export function App({ shellKind = 'electron', shellNotice, tasks }: {
+  shellKind?: 'electron' | 'tauri';
+  shellNotice?: ReactNode;
+  tasks?: ReactNode;
+}) {
   const isTauriShell = shellKind === 'tauri';
   const [theme, setTheme] = useState<ThemePreference>('system');
   const [apiAvailable] = useState<boolean>(() => typeof window !== 'undefined' && (isTauriShell ? tauriAvailable() : Boolean(window.reminderApi)));
@@ -463,12 +477,12 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
         <div className="brand-block">
           <div className="brand-title-row">
             <h1 className="brand-title">Reminder</h1>
-            <span className="brand-subtitle">Phase 1 Feasibility Shell</span>
+            {!isTauriShell && <span className="brand-subtitle">Phase 1 Feasibility Shell</span>}
           </div>
-          <div className="brand-meta">
+          {!isTauriShell && <div className="brand-meta">
             <span>AppUserModelID:</span>
             <code className="mono-code">{displayedAppUserModelId}</code>
-          </div>
+          </div>}
         </div>
 
         <div className="header-controls">
@@ -504,7 +518,6 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
         </div>
       </header>
 
-      {isTauriShell && shellNotice}
       {!isTauriShell && !apiAvailable && (
         <div className="notice-banner" role="status">
           <div className="notice-icon">
@@ -545,6 +558,8 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
       )}
 
       <main className="app-main">
+        {isTauriShell && tasks}
+        <Diagnostics notice={isTauriShell && shellNotice}>
         <section className="panel-card" aria-labelledby="runtime-heading">
           <div className="panel-header">
             <div className="panel-title-group">
@@ -810,6 +825,7 @@ export function App({ shellKind = 'electron', shellNotice }: { shellKind?: 'elec
             ))}
           </div>
         </section>
+        </Diagnostics>
       </main>
     </div>
   );

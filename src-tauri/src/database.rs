@@ -1,7 +1,7 @@
 //! SQLite v1 persistence for Phase 1 isolated probes and M1.1 task CRUD.
 //! Never opens or restores an Electron database.
 use crate::tasks::{
-    self, CreateTaskRequest, DeleteTaskRequest, DeleteTaskResult, ListTasksRequest,
+    self, CreateTaskRequest, DeleteTaskRequest, DeleteTaskResult, GetTaskRequest, ListTasksRequest,
     ListTasksResponse, SetTaskCompletedRequest, TaskCommandError, TaskItem, UpdateTaskRequest,
     TASK_SCHEMA_VERSION,
 };
@@ -115,6 +115,7 @@ pub(crate) fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
 }
 
 pub struct Database {
+    snapshot_sequence: u64,
     connection: Connection,
     path: PathBuf,
 }
@@ -902,6 +903,7 @@ impl Database {
             .busy_timeout(OPEN_COORDINATION_TIMEOUT)
             .map_err(|e| TaskCommandError::database(format!("Failed to set busy timeout: {e}")))?;
         Ok(Self {
+            snapshot_sequence: 0,
             connection,
             path: path.to_owned(),
         })
@@ -915,21 +917,51 @@ impl Database {
         &mut self,
         request: ListTasksRequest,
     ) -> Result<ListTasksResponse, TaskCommandError> {
-        tasks::list_tasks(&mut self.connection, request)
+        let mut page = tasks::list_tasks(&mut self.connection, request)?;
+        page.tasks = page.tasks.into_iter().map(TaskItem::readable).collect();
+        Ok(page)
+    }
+
+    // The Tauri task database is shared across windows under one mutex.
+    // Sequence snapshots inside that lock so IPC delivery and OS time cannot reorder them.
+    fn task_snapshot(&mut self, task: TaskItem) -> TaskItem {
+        self.snapshot_sequence += 1;
+        let mut task = task.readable();
+        task.snapshot_sequence = Some(self.snapshot_sequence);
+        task
+    }
+
+    pub fn get_task(&mut self, request: GetTaskRequest) -> Result<TaskItem, TaskCommandError> {
+        let task = tasks::get_task(&mut self.connection, request)?;
+        Ok(self.task_snapshot(task))
+    }
+
+    pub fn sticky_layout(&self, id: &str) -> rusqlite::Result<Option<crate::sticky_layout::StickyLayout>> {
+        crate::sticky_layout::read(&self.connection, id)
+    }
+
+    pub fn flush_sticky_layouts(&self, queue: &crate::sticky_layout::LayoutQueue, id: Option<&str>) {
+        queue.flush(&self.connection, id);
+    }
+
+    pub fn tick_sticky_layouts(&self, queue: &crate::sticky_layout::LayoutQueue) -> Option<Duration> {
+        queue.tick(&self.connection)
     }
 
     pub fn create_task(
         &mut self,
         request: CreateTaskRequest,
     ) -> Result<TaskItem, TaskCommandError> {
-        tasks::create_task(&mut self.connection, request)
+        let task = tasks::create_task(&mut self.connection, request)?;
+        Ok(self.task_snapshot(task))
     }
 
     pub fn update_task(
         &mut self,
         request: UpdateTaskRequest,
     ) -> Result<TaskItem, TaskCommandError> {
-        tasks::update_task(&mut self.connection, request)
+        let task = tasks::update_task(&mut self.connection, request)?;
+        Ok(self.task_snapshot(task))
     }
 
     pub fn delete_task(
@@ -943,7 +975,8 @@ impl Database {
         &mut self,
         request: SetTaskCompletedRequest,
     ) -> Result<TaskItem, TaskCommandError> {
-        tasks::set_task_completed(&mut self.connection, request)
+        let task = tasks::set_task_completed(&mut self.connection, request)?;
+        Ok(self.task_snapshot(task))
     }
 
     #[cfg(test)]
@@ -960,6 +993,7 @@ impl Database {
             .execute_batch("PRAGMA foreign_keys=ON;")
             .map_err(|e| TaskCommandError::database(e.to_string()))?;
         Ok(Self {
+            snapshot_sequence: 0,
             connection,
             path: path.to_owned(),
         })
@@ -1085,6 +1119,112 @@ fn snapshot(c: &Connection) -> Result<Vec<Vec<Vec<rusqlite::types::Value>>>, Str
 mod tests {
     use super::*;
     use rusqlite::OpenFlags;
+
+    #[test]
+    fn due_contract_fixtures_validate_and_read_back() {
+        let mut db = Database::open(Path::new(":memory:")).unwrap();
+        let fixtures: Vec<Value> =
+            serde_json::from_str(include_str!("../../tests/due-contract-fixtures.json")).unwrap();
+        for fixture in fixtures {
+            let name = fixture["name"].as_str().unwrap();
+            let due: tasks::TaskDueInput = serde_json::from_value(fixture["input"].clone()).unwrap();
+            let created = db.create_task(CreateTaskRequest {
+                title: name.into(),
+                notes: None,
+                due: Some(due.clone()),
+            });
+            let expected = &fixture["expected"];
+            if expected.is_null() {
+                assert_eq!(created.unwrap_err().code, tasks::TaskErrorCode::ValidationError, "{name}");
+                continue;
+            }
+            let created = created.unwrap_or_else(|err| panic!("{name}: {err}"));
+            let read = db.get_task(GetTaskRequest { id: created.id.clone() }).unwrap();
+            for item in [created, read] {
+                assert!(!item.due_needs_review, "{name}");
+                let item = serde_json::to_value(item).unwrap();
+                for field in ["dueKind", "originalDueDate", "originalDueAt", "dueTimezone"] {
+                    assert_eq!(&item[field], &expected[field], "{name}: {field}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_due_readback_leaves_stored_values_intact_until_explicit_change() {
+        let mut db = Database::open(Path::new(":memory:")).unwrap();
+        let task = db.create_task(CreateTaskRequest {
+            title: "Legacy deadline".into(),
+            notes: None,
+            due: None,
+        }).unwrap();
+        for invalid_at in ["2016-12-31T23:59:60.000Z", "+10000-01-01T00:59:59.000Z"] {
+            db.connection.execute(
+                "UPDATE tasks SET due_kind='instant', original_due_at=?1, due_timezone='Not/A_Zone' WHERE id=?2",
+                params![invalid_at, &task.id],
+            ).unwrap();
+            let page = db.list_tasks(ListTasksRequest::default()).unwrap();
+            assert_eq!(page.tasks[0].due_kind, "none");
+            assert!(page.tasks[0].due_needs_review);
+            let edited = db.update_task(UpdateTaskRequest {
+                id: task.id.clone(),
+                title: Some(format!("Edited {invalid_at}")),
+                notes: None,
+                due: None,
+            }).unwrap();
+            assert!(edited.due_needs_review);
+            let stored: (String, String) = db.connection.query_row(
+                "SELECT original_due_at, due_timezone FROM tasks WHERE id=?1",
+                [&task.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(stored, (invalid_at.into(), "Not/A_Zone".into()));
+        }
+        db.connection.execute(
+            "UPDATE tasks SET due_kind='date', original_due_at=NULL, original_due_date='0099-02-28' WHERE id=?1",
+            [&task.id],
+        ).unwrap();
+        let read = db.get_task(GetTaskRequest { id: task.id.clone() }).unwrap();
+        assert_eq!(read.original_due_date.as_deref(), Some("0099-02-28"));
+        assert_eq!(read.due_timezone, None);
+        assert!(read.due_needs_review);
+        let cleared = db.update_task(UpdateTaskRequest {
+            id: task.id.clone(),
+            title: None,
+            notes: None,
+            due: Some(tasks::TaskDueInput {
+                due_kind: "none".into(),
+                original_due_date: None,
+                original_due_at: None,
+                due_timezone: None,
+            }),
+        }).unwrap();
+        assert_eq!(cleared.due_kind, "none");
+        assert!(!cleared.due_needs_review);
+    }
+
+    #[test]
+    fn snapshot_sequence_advances_when_commit_timestamp_moves_backwards() {
+        let mut db = Database::open(Path::new(":memory:")).unwrap();
+        let task = db.create_task(CreateTaskRequest {
+            title: "Clock rollback".into(),
+            notes: None,
+            due: None,
+        }).unwrap();
+        db.connection.execute(
+            "UPDATE tasks SET updated_at='9999-12-31T23:59:59.999Z' WHERE id=?1",
+            [&task.id],
+        ).unwrap();
+        let before = db.get_task(GetTaskRequest { id: task.id.clone() }).unwrap();
+        let after = db.set_task_completed(SetTaskCompletedRequest {
+            id: task.id,
+            completed: true,
+        }).unwrap();
+        assert!(after.completed);
+        assert!(after.updated_at < before.updated_at);
+        assert!(after.snapshot_sequence.unwrap() > before.snapshot_sequence.unwrap());
+    }
+
     #[test]
     fn persists_and_restores_wal_all_tables() {
         let dir = tempfile::tempdir().unwrap();

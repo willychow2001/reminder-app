@@ -2,8 +2,10 @@
 //! Strictly compatible with the frozen v1 schema (`schema-v1.sql`).
 
 use crate::database::now;
+use chrono::Datelike;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, sync::OnceLock};
 use uuid::Uuid;
 
 pub const TASK_SCHEMA_VERSION: i64 = 1;
@@ -103,6 +105,60 @@ pub struct TaskItem {
     pub completed_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    pub due_kind: String,
+    pub original_due_date: Option<String>,
+    pub original_due_at: Option<String>,
+    pub due_timezone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub due_needs_review: bool,
+}
+
+impl TaskItem {
+    /// Project legacy due values for display without changing their SQLite columns.
+    pub(crate) fn readable(mut self) -> Self {
+        if self.due_timezone.as_deref().is_some_and(|zone| {
+            self.due_kind == "none" || !is_iana_timezone(zone)
+        }) {
+            self.due_timezone = None;
+            self.due_needs_review = true;
+        }
+        let valid = match self.due_kind.as_str() {
+            "date" => self.original_due_date.as_deref().is_some_and(is_calendar_date),
+            "instant" => {
+                self.original_due_at = self.original_due_at.as_deref().and_then(normalize_due_instant);
+                self.original_due_at.is_some()
+            }
+            "none" => true,
+            _ => false,
+        };
+        if !valid {
+            self.due_kind = "none".into();
+            self.original_due_date = None;
+            self.original_due_at = None;
+            self.due_timezone = None;
+            self.due_needs_review = true;
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TaskDueInput {
+    pub due_kind: String,
+    pub original_due_date: Option<String>,
+    pub original_due_at: Option<String>,
+    pub due_timezone: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedDue {
+    due_kind: &'static str,
+    original_due_date: Option<String>,
+    original_due_at: Option<String>,
+    due_timezone: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +194,7 @@ pub struct ListTasksResponse {
 pub struct CreateTaskRequest {
     pub title: String,
     pub notes: Option<String>,
+    pub due: Option<TaskDueInput>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,11 +203,18 @@ pub struct UpdateTaskRequest {
     pub id: String,
     pub title: Option<String>,
     pub notes: Option<String>,
+    pub due: Option<TaskDueInput>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DeleteTaskRequest {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GetTaskRequest {
     pub id: String,
 }
 
@@ -282,6 +346,149 @@ fn validate_list_bounds(
     Ok((filter, limit, offset))
 }
 
+fn is_iana_timezone(zone: &str) -> bool {
+    // Both writers use the same public-domain IANA names and backward links.
+    static ZONES: OnceLock<HashSet<String>> = OnceLock::new();
+    let zones = ZONES.get_or_init(|| {
+        let names: Vec<&str> =
+            serde_json::from_str(include_str!("../../src/shared/iana-timezones-2026a.json"))
+                .expect("bundled IANA timezone names");
+        names.into_iter().map(str::to_ascii_lowercase).collect()
+    });
+    zone.is_ascii() && zones.contains(&zone.to_ascii_lowercase())
+}
+
+fn validate_due_timezone(raw: Option<String>) -> Result<Option<String>, TaskCommandError> {
+    if raw.as_deref().is_some_and(|zone| !is_iana_timezone(zone)) {
+        return Err(TaskCommandError::validation(
+            "Due timezone must be a valid IANA timezone identifier.",
+            Some("due"),
+        ));
+    }
+    Ok(raw)
+}
+
+fn is_calendar_date(value: &str) -> bool {
+    value.len() == 10
+        && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok_and(|date| {
+            (1..=9999).contains(&date.year()) && date.format("%Y-%m-%d").to_string() == value
+        })
+}
+
+fn normalize_due_instant(value: &str) -> Option<String> {
+    // Chrono also accepts lowercase separators, leap seconds and long fractions.
+    // Check the wire grammar before delegating calendar and offset arithmetic.
+    let (date, rest) = value.split_once('T')?;
+    if !is_calendar_date(date) {
+        return None;
+    }
+    let time = if let Some(time) = rest.strip_suffix('Z') {
+        time
+    } else {
+        let (time, offset) = rest.split_at_checked(rest.len().checked_sub(6)?)?;
+        let [b'+' | b'-', h1, h2, b':', m1, m2] = offset.as_bytes() else {
+            return None;
+        };
+        if ![h1, h2, m1, m2].into_iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        time
+    };
+    let (hms, fraction) = time.split_once('.').unwrap_or((time, ""));
+    let [h1, h2, b':', m1, m2, b':', s1, s2] = hms.as_bytes() else {
+        return None;
+    };
+    if ![h1, h2, m1, m2, s1, s2].into_iter().all(u8::is_ascii_digit)
+        || *s1 > b'5'
+        || (time.len() != hms.len()
+            && (!(1..=9).contains(&fraction.len()) || !fraction.bytes().all(|b| b.is_ascii_digit())))
+    {
+        return None;
+    }
+    let utc = chrono::DateTime::parse_from_rfc3339(value).ok()?.to_utc();
+    (1..=9999).contains(&utc.year()).then(|| {
+        utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    })
+}
+
+fn validate_task_due(input: TaskDueInput) -> Result<ValidatedDue, TaskCommandError> {
+    match input.due_kind.as_str() {
+        "none" => {
+            if input.original_due_date.is_some()
+                || input.original_due_at.is_some()
+                || input.due_timezone.is_some()
+            {
+                return Err(TaskCommandError::validation(
+                    "Cleared due date must not include date, instant, or timezone fields.",
+                    Some("due"),
+                ));
+            }
+            Ok(ValidatedDue {
+                due_kind: "none",
+                original_due_date: None,
+                original_due_at: None,
+                due_timezone: None,
+            })
+        }
+        "date" => {
+            let date_str = input.original_due_date.ok_or_else(|| {
+                TaskCommandError::validation(
+                    "Due date must be a valid YYYY-MM-DD calendar date.",
+                    Some("due"),
+                )
+            })?;
+            if input.original_due_at.is_some() {
+                return Err(TaskCommandError::validation(
+                    "Date-only due value cannot include an instant timestamp.",
+                    Some("due"),
+                ));
+            }
+            if !is_calendar_date(&date_str) {
+                return Err(TaskCommandError::validation(
+                    "Due date must be a valid YYYY-MM-DD calendar date.",
+                    Some("due"),
+                ));
+            }
+            Ok(ValidatedDue {
+                due_kind: "date",
+                original_due_date: Some(date_str),
+                original_due_at: None,
+                due_timezone: validate_due_timezone(input.due_timezone)?,
+            })
+        }
+        "instant" => {
+            let raw_at = input.original_due_at.ok_or_else(|| {
+                TaskCommandError::validation(
+                    "Due date and time must be a valid ISO-8601 timestamp.",
+                    Some("due"),
+                )
+            })?;
+            if input.original_due_date.is_some() {
+                return Err(TaskCommandError::validation(
+                    "Timed due value cannot include a date-only field.",
+                    Some("due"),
+                ));
+            }
+            let normalized = normalize_due_instant(&raw_at).ok_or_else(|| {
+                TaskCommandError::validation(
+                    "Due date and time must be a valid ISO-8601 timestamp.",
+                    Some("due"),
+                )
+            })?;
+            Ok(ValidatedDue {
+                due_kind: "instant",
+                original_due_date: None,
+                original_due_at: Some(normalized),
+                due_timezone: validate_due_timezone(input.due_timezone)?,
+            })
+        }
+        _ => Err(TaskCommandError::validation(
+            "Due kind must be \"none\", \"date\", or \"instant\".",
+            Some("due"),
+        )),
+    }
+}
+
 fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskItem> {
     let status: String = row.get(3)?;
     let completed = status == "done";
@@ -294,6 +501,12 @@ fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskItem> {
         completed_at: row.get(4)?,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
+        due_kind: row.get(7)?,
+        original_due_date: row.get(8)?,
+        original_due_at: row.get(9)?,
+        due_timezone: row.get(10)?,
+        snapshot_sequence: None,
+        due_needs_review: false,
     })
 }
 
@@ -306,12 +519,13 @@ fn read_active_task(
     id: &str,
 ) -> Result<Option<(TaskItem, String)>, TaskCommandError> {
     conn.query_row(
-        "SELECT id, title, notes, status, completed_at, created_at, updated_at, raw_input \
+        "SELECT id, title, notes, status, completed_at, created_at, updated_at, \
+         due_kind, original_due_date, original_due_at, due_timezone, raw_input \
          FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
         [id],
         |row| {
             let item = map_task_row(row)?;
-            let raw_input: String = row.get(7)?;
+            let raw_input: String = row.get(11)?;
             Ok((item, raw_input))
         },
     )
@@ -331,21 +545,24 @@ pub fn list_tasks(
     let (count_sql, select_sql) = match filter {
         TaskListFilter::All => (
             "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL",
-            "SELECT id, title, notes, status, completed_at, created_at, updated_at \
+            "SELECT id, title, notes, status, completed_at, created_at, updated_at, \
+             due_kind, original_due_date, original_due_at, due_timezone \
              FROM tasks WHERE deleted_at IS NULL \
              ORDER BY created_at DESC, rowid DESC, id ASC \
              LIMIT ?1 OFFSET ?2",
         ),
         TaskListFilter::Open => (
             "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status = 'open'",
-            "SELECT id, title, notes, status, completed_at, created_at, updated_at \
+            "SELECT id, title, notes, status, completed_at, created_at, updated_at, \
+             due_kind, original_due_date, original_due_at, due_timezone \
              FROM tasks WHERE deleted_at IS NULL AND status = 'open' \
              ORDER BY created_at DESC, rowid DESC, id ASC \
              LIMIT ?1 OFFSET ?2",
         ),
         TaskListFilter::Completed => (
             "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL AND status = 'done'",
-            "SELECT id, title, notes, status, completed_at, created_at, updated_at \
+            "SELECT id, title, notes, status, completed_at, created_at, updated_at, \
+             due_kind, original_due_date, original_due_at, due_timezone \
              FROM tasks WHERE deleted_at IS NULL AND status = 'done' \
              ORDER BY created_at DESC, rowid DESC, id ASC \
              LIMIT ?1 OFFSET ?2",
@@ -378,6 +595,19 @@ pub fn list_tasks(
     })
 }
 
+pub fn get_task(
+    connection: &mut Connection,
+    request: GetTaskRequest,
+) -> Result<TaskItem, TaskCommandError> {
+    let id = validate_task_id(&request.id)?;
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(db_err)?;
+    let (item, _) = read_active_task(&tx, &id)?.ok_or_else(|| TaskCommandError::not_found(&id))?;
+    tx.commit().map_err(db_err)?;
+    Ok(item)
+}
+
 pub fn create_task(
     connection: &mut Connection,
     request: CreateTaskRequest,
@@ -386,6 +616,15 @@ pub fn create_task(
     let notes = match request.notes {
         Some(raw) => validate_task_notes(&raw)?,
         None => String::new(),
+    };
+    let due = match request.due {
+        Some(raw_due) => validate_task_due(raw_due)?,
+        None => ValidatedDue {
+            due_kind: "none",
+            original_due_date: None,
+            original_due_at: None,
+            due_timezone: None,
+        },
     };
 
     let id = Uuid::new_v4().to_string();
@@ -396,10 +635,22 @@ pub fn create_task(
         .map_err(db_err)?;
     tx.execute(
         "INSERT INTO tasks (\
-            id, title, raw_input, notes, urgency, status, due_kind, reminder_revision, \
-            created_at, updated_at, completed_at, deleted_at\
-         ) VALUES (?1, ?2, ?3, ?4, 'normal', 'open', 'none', 0, ?5, ?6, NULL, NULL)",
-        params![&id, &title, &title, &notes, &timestamp, &timestamp],
+            id, title, raw_input, notes, urgency, status, \
+            due_kind, original_due_date, original_due_at, due_timezone, \
+            reminder_revision, created_at, updated_at, completed_at, deleted_at\
+         ) VALUES (?1, ?2, ?3, ?4, 'normal', 'open', ?5, ?6, ?7, ?8, 0, ?9, ?10, NULL, NULL)",
+        params![
+            &id,
+            &title,
+            &title,
+            &notes,
+            due.due_kind,
+            &due.original_due_date,
+            &due.original_due_at,
+            &due.due_timezone,
+            &timestamp,
+            &timestamp
+        ],
     )
     .map_err(db_err)?;
 
@@ -422,10 +673,14 @@ pub fn update_task(
         Some(raw) => Some(validate_task_notes(&raw)?),
         None => None,
     };
+    let next_due_opt = match request.due {
+        Some(raw_due) => Some(validate_task_due(raw_due)?),
+        None => None,
+    };
 
-    if next_title_opt.is_none() && next_notes_opt.is_none() {
+    if next_title_opt.is_none() && next_notes_opt.is_none() && next_due_opt.is_none() {
         return Err(TaskCommandError::validation(
-            "Task update requires at least one of title or notes.",
+            "Task update requires at least one of title, notes, or due.",
             None,
         ));
     }
@@ -439,8 +694,28 @@ pub fn update_task(
 
     let final_title = next_title_opt.unwrap_or_else(|| existing.title.clone());
     let final_notes = next_notes_opt.unwrap_or_else(|| existing.notes.clone());
+    let (final_due_kind, final_due_date, final_due_at, final_due_tz) = match next_due_opt {
+        Some(d) => (
+            d.due_kind.to_owned(),
+            d.original_due_date,
+            d.original_due_at,
+            d.due_timezone,
+        ),
+        None => (
+            existing.due_kind.clone(),
+            existing.original_due_date.clone(),
+            existing.original_due_at.clone(),
+            existing.due_timezone.clone(),
+        ),
+    };
 
-    if final_title == existing.title && final_notes == existing.notes {
+    if final_title == existing.title
+        && final_notes == existing.notes
+        && final_due_kind == existing.due_kind
+        && final_due_date == existing.original_due_date
+        && final_due_at == existing.original_due_at
+        && final_due_tz == existing.due_timezone
+    {
         tx.commit().map_err(db_err)?;
         return Ok(existing);
     }
@@ -454,12 +729,18 @@ pub fn update_task(
 
     let affected = tx
         .execute(
-            "UPDATE tasks SET title = ?1, raw_input = ?2, notes = ?3, updated_at = ?4 \
-             WHERE id = ?5 AND deleted_at IS NULL",
+            "UPDATE tasks SET title = ?1, raw_input = ?2, notes = ?3, \
+             due_kind = ?4, original_due_date = ?5, original_due_at = ?6, due_timezone = ?7, \
+             updated_at = ?8 \
+             WHERE id = ?9 AND deleted_at IS NULL",
             params![
                 &final_title,
                 &final_raw_input,
                 &final_notes,
+                &final_due_kind,
+                &final_due_date,
+                &final_due_at,
+                &final_due_tz,
                 &updated_at,
                 &id
             ],
@@ -547,6 +828,7 @@ pub fn delete_task(
     };
 
     if let Some(deleted_at) = current_deleted_at {
+        crate::sticky_layout::remove(&tx, &id).map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         return Ok(DeleteTaskResult {
             id,
@@ -567,6 +849,7 @@ pub fn delete_task(
     if affected != 1 {
         return Err(TaskCommandError::not_found(&id));
     }
+    crate::sticky_layout::remove(&tx, &id).map_err(db_err)?;
     tx.commit().map_err(db_err)?;
 
     Ok(DeleteTaskResult {
@@ -620,7 +903,7 @@ mod tests {
             "\u{0085}\u{FEFF}",
         ] {
             let err = db
-                .create_task(CreateTaskRequest {
+                .create_task(CreateTaskRequest { due: None,
                     title: bad_title.into(),
                     notes: None,
                 })
@@ -636,7 +919,7 @@ mod tests {
         // Overlong titles (ASCII, Chinese, emoji > 200 Unicode scalar chars) rejected.
         for overlong in ["a".repeat(201), "測".repeat(201), "📝".repeat(201)] {
             let err = db
-                .create_task(CreateTaskRequest {
+                .create_task(CreateTaskRequest { due: None,
                     title: overlong,
                     notes: None,
                 })
@@ -647,7 +930,7 @@ mod tests {
 
         // NUL bytes rejected in title and notes.
         let nul_title = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "bad\0title".into(),
                 notes: None,
             })
@@ -655,7 +938,7 @@ mod tests {
         assert_eq!(nul_title.code, TaskErrorCode::ValidationError);
 
         let nul_notes = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "Valid".into(),
                 notes: Some("line1\0line2".into()),
             })
@@ -665,7 +948,7 @@ mod tests {
 
         // Overlong notes (> 4000 chars) rejected.
         let overlong_notes = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "Valid".into(),
                 notes: Some("備".repeat(4001)),
             })
@@ -677,7 +960,7 @@ mod tests {
         let boundary_title = format!("{}{}", "中".repeat(100), "📝".repeat(100));
         let boundary_notes = "註".repeat(4000);
         let boundary = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: format!("  {boundary_title}  "),
                 notes: Some(boundary_notes.clone()),
             })
@@ -687,7 +970,7 @@ mod tests {
 
         // Chinese multi-line notes normalize CRLF/CR -> LF and persist across close/reopen.
         let multiline = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "  買牛奶與覆診清單  ".into(),
                 notes: Some("第一行：全脂牛奶 🥛\r\n  第二行：帶病歷\r第三行\n\n第五行".into()),
             })
@@ -715,7 +998,7 @@ mod tests {
     fn rejects_invalid_and_missing_ids_and_empty_updates() {
         let (_dir, _path, mut db) = temp_db();
         let task = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "Base task".into(),
                 notes: Some("Notes".into()),
             })
@@ -738,7 +1021,7 @@ mod tests {
         ];
         for bad_id in malformed_ids {
             assert_eq!(
-                db.update_task(UpdateTaskRequest {
+                db.update_task(UpdateTaskRequest { due: None,
                     id: bad_id.into(),
                     title: Some("New".into()),
                     notes: None,
@@ -767,7 +1050,7 @@ mod tests {
         // Valid UUID that does not exist returns NotFound.
         let missing_id = "00000000-0000-4000-8000-000000000000".to_string();
         assert_eq!(
-            db.update_task(UpdateTaskRequest {
+            db.update_task(UpdateTaskRequest { due: None,
                 id: missing_id.clone(),
                 title: Some("Updated".into()),
                 notes: None,
@@ -794,7 +1077,7 @@ mod tests {
 
         // Update with neither title nor notes fails with ValidationError.
         let empty_update = db
-            .update_task(UpdateTaskRequest {
+            .update_task(UpdateTaskRequest { due: None,
                 id: task.id.clone(),
                 title: None,
                 notes: None,
@@ -804,7 +1087,7 @@ mod tests {
 
         // Update with whitespace-only title or overlong notes fails without mutating existing task.
         let ws_update = db
-            .update_task(UpdateTaskRequest {
+            .update_task(UpdateTaskRequest { due: None,
                 id: task.id.clone(),
                 title: Some("  \u{3000}\n ".into()),
                 notes: None,
@@ -814,7 +1097,7 @@ mod tests {
         assert_eq!(ws_update.field.as_deref(), Some("title"));
 
         let overlong_update = db
-            .update_task(UpdateTaskRequest {
+            .update_task(UpdateTaskRequest { due: None,
                 id: task.id.clone(),
                 title: None,
                 notes: Some("長".repeat(4001)),
@@ -858,19 +1141,19 @@ mod tests {
 
         // Identical titles allowed with distinct IDs.
         let t1 = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "重複標題".into(),
                 notes: Some("第一項".into()),
             })
             .unwrap();
         let t2 = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "重複標題".into(),
                 notes: Some("第二項".into()),
             })
             .unwrap();
         let t3 = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "第三項".into(),
                 notes: None,
             })
@@ -879,7 +1162,7 @@ mod tests {
 
         // No-op edit preserves updated_at.
         let same_edit = db
-            .update_task(UpdateTaskRequest {
+            .update_task(UpdateTaskRequest { due: None,
                 id: t1.id.clone(),
                 title: Some("重複標題".into()),
                 notes: Some("第一項".into()),
@@ -889,7 +1172,7 @@ mod tests {
 
         // Partial edit updates only notes while preserving title.
         let edited = db
-            .update_task(UpdateTaskRequest {
+            .update_task(UpdateTaskRequest { due: None,
                 id: t1.id.clone(),
                 title: None,
                 notes: Some("更新後的備註\n第二行".into()),
@@ -1003,7 +1286,7 @@ mod tests {
         assert_eq!(del2.deleted_at, del1.deleted_at);
 
         assert_eq!(
-            db.update_task(UpdateTaskRequest {
+            db.update_task(UpdateTaskRequest { due: None,
                 id: t3.id.clone(),
                 title: Some("After delete".into()),
                 notes: None,
@@ -1063,7 +1346,7 @@ mod tests {
             .unwrap();
 
         let edited = db
-            .update_task(UpdateTaskRequest {
+            .update_task(UpdateTaskRequest { due: None,
                 id: id.clone(),
                 title: Some("Renamed".into()),
                 notes: Some("Updated note".into()),
@@ -1193,7 +1476,7 @@ mod tests {
                     let item = {
                         let mut guard = shared_clone.lock().unwrap();
                         guard
-                            .create_task(CreateTaskRequest {
+                            .create_task(CreateTaskRequest { due: None,
                                 title: format!("快速任務 w{worker}-{idx}"),
                                 notes: Some(format!("批次 {worker}\n項目 {idx}")),
                             })
@@ -1202,7 +1485,7 @@ mod tests {
                     if idx % 2 == 0 {
                         let mut guard = shared_clone.lock().unwrap();
                         guard
-                            .update_task(UpdateTaskRequest {
+                            .update_task(UpdateTaskRequest { due: None,
                                 id: item.id.clone(),
                                 title: Some(format!("已編輯 w{worker}-{idx}")),
                                 notes: None,
@@ -1256,7 +1539,7 @@ mod tests {
     fn handles_readonly_trigger_rollback_lock_and_incomplete_schema_errors() {
         let (dir, path, mut db) = temp_db();
         let task = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "Initial".into(),
                 notes: Some("Keep intact".into()),
             })
@@ -1270,7 +1553,7 @@ mod tests {
             )
             .unwrap();
         let err = db
-            .update_task(UpdateTaskRequest {
+            .update_task(UpdateTaskRequest { due: None,
                 id: task.id.clone(),
                 title: Some("Should rollback".into()),
                 notes: Some("Should not persist".into()),
@@ -1288,7 +1571,7 @@ mod tests {
         let mut ro = Database::open_read_only_for_test(&path).unwrap();
         assert_eq!(ro.list_tasks(ListTasksRequest::default()).unwrap().total, 1);
         assert_eq!(
-            ro.create_task(CreateTaskRequest {
+            ro.create_task(CreateTaskRequest { due: None,
                 title: "RO create".into(),
                 notes: None,
             })
@@ -1297,7 +1580,7 @@ mod tests {
             TaskErrorCode::DatabaseError
         );
         assert_eq!(
-            ro.update_task(UpdateTaskRequest {
+            ro.update_task(UpdateTaskRequest { due: None,
                 id: task.id.clone(),
                 title: Some("RO update".into()),
                 notes: None,
@@ -1330,7 +1613,7 @@ mod tests {
         let blocker = Connection::open(&path).unwrap();
         blocker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
         let lock_err = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "Blocked write".into(),
                 notes: None,
             })
@@ -1428,7 +1711,7 @@ mod tests {
     fn handles_same_task_contention_across_threads() {
         let (_dir, path, mut db) = temp_db();
         let target = db
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "共享任務".into(),
                 notes: Some("初始備註".into()),
             })
@@ -1442,7 +1725,7 @@ mod tests {
                 for step in 0..10 {
                     let mut guard = shared_clone.lock().unwrap();
                     guard
-                        .update_task(UpdateTaskRequest {
+                        .update_task(UpdateTaskRequest { due: None,
                             id: task_id.clone(),
                             title: Some(format!("共享任務 w{worker}-{step}")),
                             notes: Some(format!("行1 w{worker}\n行2 {step}")),
@@ -1587,7 +1870,7 @@ mod tests {
         assert_eq!(listed.tasks[0].title, "中斷前已提交的任務");
 
         let created = recovered
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "恢復後新增".into(),
                 notes: None,
             })
@@ -1606,7 +1889,7 @@ mod tests {
     fn supports_independent_connections_editing_disjoint_fields() {
         let (_dir, path, mut db_setup) = temp_db();
         let task = db_setup
-            .create_task(CreateTaskRequest {
+            .create_task(CreateTaskRequest { due: None,
                 title: "Initial title".into(),
                 notes: Some("Initial notes".into()),
             })
@@ -1621,7 +1904,7 @@ mod tests {
         let thread_a = thread::spawn(move || {
             let mut conn = Database::open_for_tasks(&path_a).unwrap();
             for i in 0..20 {
-                conn.update_task(UpdateTaskRequest {
+                conn.update_task(UpdateTaskRequest { due: None,
                     id: id_a.clone(),
                     title: Some(format!("title-{i}")),
                     notes: None,
@@ -1632,7 +1915,7 @@ mod tests {
         let thread_b = thread::spawn(move || {
             let mut conn = Database::open_for_tasks(&path_b).unwrap();
             for i in 0..20 {
-                conn.update_task(UpdateTaskRequest {
+                conn.update_task(UpdateTaskRequest { due: None,
                     id: id_b.clone(),
                     title: None,
                     notes: Some(format!("notes-{i}")),
@@ -1742,7 +2025,7 @@ mod tests {
             handles.push(thread::spawn(move || {
                 b.wait();
                 let mut db = Database::open_for_tasks(&p).unwrap();
-                db.create_task(CreateTaskRequest {
+                db.create_task(CreateTaskRequest { due: None,
                     title: format!("同時初始化任務 {idx}"),
                     notes: None,
                 })
@@ -1812,7 +2095,7 @@ mod tests {
                     b.wait();
                     let mut db = Database::open_for_tasks(&p)
                         .unwrap_or_else(|e| panic!("round {round} worker {worker} failed: {e:?}"));
-                    db.create_task(CreateTaskRequest {
+                    db.create_task(CreateTaskRequest { due: None,
                         title: format!("靜止並發 r{round}-w{worker}"),
                         notes: None,
                     })
@@ -2025,6 +2308,124 @@ mod tests {
 
         // Once the external lock is released, opening must succeed immediately.
         assert!(Database::open_for_tasks(&path).is_ok());
+    }
+
+    #[test]
+    fn supports_due_time_create_edit_preserve_clear_and_validation() {
+        let (_dir, _path, mut db) = temp_db();
+
+        // Create without due -> none (no invented midnight/default)
+        let plain = db
+            .create_task(CreateTaskRequest {
+                title: "No deadline".into(),
+                notes: None,
+                due: None,
+            })
+            .unwrap();
+        assert_eq!(plain.due_kind, "none");
+        assert_eq!(plain.original_due_date, None);
+        assert_eq!(plain.original_due_at, None);
+        assert_eq!(plain.due_timezone, None);
+
+        // Set timed due via update_task (normalized to UTC millis)
+        let with_due = db
+            .update_task(UpdateTaskRequest {
+                id: plain.id.clone(),
+                title: None,
+                notes: None,
+                due: Some(TaskDueInput {
+                    due_kind: "instant".into(),
+                    original_due_date: None,
+                    original_due_at: Some("2026-12-31T18:30:00+08:00".into()),
+                    due_timezone: Some("Asia/Taipei".into()),
+                }),
+            })
+            .unwrap();
+        assert_eq!(with_due.due_kind, "instant");
+        assert_eq!(
+            with_due.original_due_at.as_deref(),
+            Some("2026-12-31T10:30:00.000Z")
+        );
+        assert_eq!(with_due.due_timezone.as_deref(), Some("Asia/Taipei"));
+
+        // Editing title/notes only and toggling completion must preserve due fields
+        let renamed = db
+            .update_task(UpdateTaskRequest {
+                id: plain.id.clone(),
+                title: Some("Renamed with due".into()),
+                notes: Some("Keep deadline".into()),
+                due: None,
+            })
+            .unwrap();
+        assert_eq!(
+            renamed.original_due_at.as_deref(),
+            Some("2026-12-31T10:30:00.000Z")
+        );
+        let done = db
+            .set_task_completed(SetTaskCompletedRequest {
+                id: plain.id.clone(),
+                completed: true,
+            })
+            .unwrap();
+        assert_eq!(
+            done.original_due_at.as_deref(),
+            Some("2026-12-31T10:30:00.000Z")
+        );
+
+        // Clearing due explicitly resets all due columns
+        let cleared = db
+            .update_task(UpdateTaskRequest {
+                id: plain.id.clone(),
+                title: None,
+                notes: None,
+                due: Some(TaskDueInput {
+                    due_kind: "none".into(),
+                    original_due_date: None,
+                    original_due_at: None,
+                    due_timezone: None,
+                }),
+            })
+            .unwrap();
+        assert_eq!(cleared.due_kind, "none");
+        assert_eq!(cleared.original_due_at, None);
+        assert_eq!(cleared.original_due_date, None);
+        assert_eq!(cleared.due_timezone, None);
+
+        // Invalid combinations rejected
+        assert_eq!(
+            db.create_task(CreateTaskRequest {
+                title: "Bad".into(),
+                notes: None,
+                due: Some(TaskDueInput {
+                    due_kind: "instant".into(),
+                    original_due_date: Some("2026-12-31".into()),
+                    original_due_at: Some("2026-12-31T10:30:00.000Z".into()),
+                    due_timezone: None,
+                }),
+            })
+            .unwrap_err()
+            .code,
+            TaskErrorCode::ValidationError
+        );
+        // P2-3: Invalid traversal / malformed dueTimezone rejected
+        for bad_tz in ["../../../etc/passwd", "/UTC", "Asia//Taipei", "UTC ", "a/b/c/d"] {
+            assert_eq!(
+                db.create_task(CreateTaskRequest {
+                    title: "Bad tz".into(),
+                    notes: None,
+                    due: Some(TaskDueInput {
+                        due_kind: "instant".into(),
+                        original_due_date: None,
+                        original_due_at: Some("2026-12-31T10:30:00.000Z".into()),
+                        due_timezone: Some(bad_tz.into()),
+                    }),
+                })
+                .unwrap_err()
+                .code,
+                TaskErrorCode::ValidationError,
+                "should reject timezone {bad_tz}"
+            );
+        }
     }
 
     #[test]
